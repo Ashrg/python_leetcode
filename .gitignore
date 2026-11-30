@@ -14,3 +14,6 @@ venv/
 # Editors / IDEs
 .idea/
 .vscode/
+
+# Local scratch
+test.py
