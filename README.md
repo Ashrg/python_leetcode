@@ -22,9 +22,10 @@ python_leetcode/
 │   ├── system_design/
 │   └── interview_prep/
 ├── projects/
+│   └── react_agent/
 └── archive/
 ```
 
 ## 更新记录（GMT+0）
 
-- **2026-11-30**：新增 LeetCode 1456、1343、2134、3439、1888 题解
+- **2026-11-30**：新增 LeetCode 1456、1343、2134、3439、1888 题解；新增项目 react_agent

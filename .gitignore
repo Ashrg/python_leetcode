@@ -17,3 +17,16 @@ venv/
 
 # Local scratch
 test.py
+
+# projects/react_agent excluded files
+projects/react_agent/.gitignore
+projects/react_agent/.claude/
+projects/react_agent/system_config.py
+projects/react_agent/requirements.txt
+projects/react_agent/hello.py
+projects/react_agent/tool_manage.py
+projects/react_agent/:memory
+projects/react_agent/memory/
+projects/react_agent/*.md
+projects/react_agent/test/
+projects/react_agent/*test*.py
