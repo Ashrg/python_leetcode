@@ -87,3 +87,9 @@ class Solution:
                 return k
 
         return ans
+
+"""     更python的写法
+        for c in s[:k]:
+            if c in vowel:
+                currcount+=1
+                """
