@@ -28,5 +28,6 @@ projects/react_agent/tool_manage.py
 projects/react_agent/:memory
 projects/react_agent/memory/
 projects/react_agent/*.md
+!projects/react_agent/revised.md
 projects/react_agent/test/
 projects/react_agent/*test*.py
