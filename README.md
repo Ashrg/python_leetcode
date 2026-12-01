@@ -28,5 +28,5 @@ python_leetcode/
 
 ## 更新记录（GMT+0）
 
-- **2026-12-01**：新增 LeetCode 713、904、930、1004、3795 题解及不定长滑动窗口总结；更新 react_agent 文档（docs 与 revised.md）
+- **2026-12-01**：新增 LeetCode 713、904、930、1004、3795 题解及不定长滑动窗口总结；更新 react_agent 文档（docs 与 revised.md）；新增 knowledge_base 并发与面经笔记
 - **2026-11-30**：新增 LeetCode 1456、1343、2134、3439、1888 题解；新增项目 react_agent 及 revised.md
