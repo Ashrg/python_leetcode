@@ -1,8 +1,9 @@
 
-from agent import Agent
-from system_config import USER_MD_PATH
-from file_guard import FileGuard
-from tools import ReadFile, WriteFile, ManageUserMemory
+from react_agent.core.agent import Agent
+from react_agent.tools.file_guard import FileGuard
+from react_agent.config import USER_MD_PATH
+from react_agent.tools.tools import ManageUserMemory, ReadFile, WriteFile
+
 
 def main():
     guard = FileGuard()

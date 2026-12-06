@@ -3,8 +3,8 @@ from typing import Optional
 
 from openai import OpenAI
 
-from embedder import EmbeddingProvider, get_embedder
-from history_store import HistoryStore
+from react_agent.memory.embedder import EmbeddingProvider, get_embedder
+from react_agent.memory.history_store import HistoryStore
 
 # USER.md 模板
 _USER_MD_TEMPLATE = """\

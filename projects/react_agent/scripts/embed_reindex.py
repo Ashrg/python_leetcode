@@ -9,12 +9,12 @@
 import sys
 from pathlib import Path
 
-# 让脚本能找到项目根目录下的模块
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# 让脚本能找到 src 目录下的包
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from history_store import HistoryStore            # noqa: E402
-from embedder import get_embedder                 # noqa: E402
-from system_config import (                       # noqa: E402
+from react_agent.memory.history_store import HistoryStore            # noqa: E402
+from react_agent.memory.embedder import get_embedder                 # noqa: E402
+from react_agent.config import (                       # noqa: E402
     HISTORY_DB_PATH, EMBED_BACKEND, EMBED_MODEL_ID, EMBED_DIM,
     EMBED_MAX_TOKENS, EMBED_TOOL_RESULTS,
 )

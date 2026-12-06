@@ -2,9 +2,10 @@ import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
-from file_guard import FileGuard
+
 from pydantic import BaseModel, Field
 
+from react_agent.tools.file_guard import FileGuard
 
 #BaseModel  pydantic自带的类 用于规范参数的输入格式 运行时自动进行类型检验传入类型
 #继承该类同时可以用.model_dump()函数 自动把输出转为dict类型 也有.model_dump_json() .model_dump.scheam() scheam格式可以直接传给llm
@@ -49,7 +50,7 @@ class ReadFile(Tool):
     """读取文件内容"""
 
     name = "read_file"
-    description = "读取指定路径的文件内容，返回文件中的文本。"
+    description = "读取指定路径的文本文件内容，并记录当前文件版本指纹供后续安全写入。"
     params_model = ReadFileParams
 
     def __init__(self, guard: FileGuard) -> None:
@@ -63,7 +64,11 @@ class WriteFile(Tool):
     """写入内容到文件"""
 
     name = "write_file"
-    description = "将文本内容写入指定路径的文件。如果文件已存在则覆盖，不存在则创建。"
+    description = (
+        "将文本内容写入指定路径的文件（不存在则自动创建）。\n"
+        "安全规则：修改已有文件前必须先调用 read_file；"
+        "若返回写入冲突提示，必须先重新 read_file 获取最新内容并合并后再写入。"
+    )
     params_model = WriteFileParams
 
     def __init__(self, guard: FileGuard) -> None:

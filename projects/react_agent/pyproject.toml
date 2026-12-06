@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "react-agent"
+version = "0.1.0"
+description = "Lightweight framework-free ReAct Agent with FileGuard and 3-layer hybrid memory"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "openai",
+    "pydantic",
+    "jieba",
+    "numpy",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+bge = [
+    "torch==2.2.2",
+    "transformers",
+    "modelscope",
+]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+react-agent = "react_agent.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

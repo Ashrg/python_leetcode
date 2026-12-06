@@ -14,7 +14,6 @@ from typing import Optional
 import jieba
 import numpy as np
 
-
 # ── 建表 DDL ─────────────────────────────────────────────────────
 
 _DDL = """

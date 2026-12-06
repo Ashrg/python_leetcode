@@ -16,11 +16,10 @@
 """
 
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import Optional
 
-import numpy as np
 import jieba
-
+import numpy as np
 
 # BGE 检索查询指令前缀(训练约定:查询加、文档不加)
 BGE_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："

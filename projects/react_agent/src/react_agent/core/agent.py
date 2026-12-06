@@ -1,23 +1,37 @@
 import json
 from datetime import datetime
+
 from openai import OpenAI
-from system_config import (
-    API_KEY, Base_URl, Model_Name,
-    MAX_CONTEXT_TOKENS, KEEP_RECENT_MESSAGES, COMPRESSION_MODEL,
-    HISTORY_DB_PATH, RETRIEVAL_MODEL, SEARCH_TOP_K, NEIGHBOR_WINDOW,
+
+from react_agent.memory.memory_manager import MemoryManager
+from react_agent.config import (
+    API_KEY,
+    COMPRESSION_MODEL,
+    EMBED_BACKEND,
+    EMBED_DIM,
+    EMBED_MAX_TOKENS,
+    EMBED_MODEL_ID,
+    EMBED_TOOL_RESULTS,
+    EMBED_TOP_K,
+    HISTORY_DB_PATH,
+    KEEP_RECENT_MESSAGES,
+    MAX_CONTEXT_TOKENS,
+    NEIGHBOR_WINDOW,
+    RETRIEVAL_MODEL,
+    RRF_K,
+    SEARCH_TOP_K,
     USER_MD_PATH,
-    EMBED_BACKEND, EMBED_MODEL_ID, EMBED_DIM, EMBED_TOP_K, RRF_K,
-    EMBED_TOOL_RESULTS, EMBED_MAX_TOKENS,
+    BASE_URL,
+    MODEL_NAME,
 )
-from tools import Tool
-from memory_manager import MemoryManager
+from react_agent.tools.tools import Tool
 
 
 class Agent:
 
     def __init__(self, tools, memory_manager=None):
-        self.client = OpenAI(api_key=API_KEY, base_url=Base_URl)
-        self.model_name = Model_Name
+        self.client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+        self.model_name = MODEL_NAME
 
         #tools 模块
         self.tools: dict[str, Tool] = {tool.name: tool for tool in tools}
