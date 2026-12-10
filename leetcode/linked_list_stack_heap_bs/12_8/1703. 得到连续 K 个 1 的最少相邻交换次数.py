@@ -29,7 +29,7 @@ premium lock icon
 解释：nums 已经有连续 2 个 1 了。
 
 """
-from collections import accumulate
+from itertools import accumulate
 
 class Solution:
     def minMoves(self, nums: list[int], k: int) -> int:

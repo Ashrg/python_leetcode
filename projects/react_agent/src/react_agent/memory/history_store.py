@@ -7,12 +7,21 @@
 搜索时对查询词同样切分后再做 FTS5 匹配。
 """
 
+from __future__ import annotations
+
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
 import jieba
 import numpy as np
+
+_STOPWORDS = frozenset({
+    "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一",
+    "上", "也", "很", "到", "说", "要", "去", "你", "会", "着", "没有", "看",
+    "好", "自己", "这", "那", "吗", "呢", "吧", "啊", "哦", "嗯", "请", "帮",
+    "把", "被", "怎么", "什么", "哪里", "之前", "那个",
+})
 
 # ── 建表 DDL ─────────────────────────────────────────────────────
 
@@ -50,7 +59,7 @@ END;
 
 -- DELETE 触发器：自动从 FTS 索引删除
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, content) 
+    INSERT INTO messages_fts(messages_fts, rowid, content_segmented) 
     VALUES ('delete', old.id, old.content_segmented);
 END;
 """
@@ -65,8 +74,11 @@ class HistoryStore:
         #连接表
         self._conn = sqlite3.connect(db_path)
         self._conn.row_factory = sqlite3.Row
+        # 迁移清理：旧版 messages_ad 触发器存在列名笔误，先删再重建
+        self._conn.execute("DROP TRIGGER IF EXISTS messages_ad;")
         self._conn.executescript(_DDL)
         self._conn.commit()
+        self._embedding_cache: dict[tuple[Optional[str], Optional[int]], dict[int, np.ndarray]] = {}
 
     # ---- 中文分词 ----
 
@@ -104,19 +116,19 @@ class HistoryStore:
         对查询词先做 jieba 分词，再用双引号短语匹配，
         让 FTS5 按切好的 token 做精确检索。
         """
-        #对搜索消息进行分词
+        # 对搜索消息进行分词并过滤停用词
         segmented = self.segment(query)
-        
-        #tokens = [t.strip() for t in segmented.split() if t.strip()]
-        tokens = [t.strip() for t in segmented.split() if t.strip() and len(t.strip()) > 1]
+        raw_tokens = [t.strip() for t in segmented.split() if t.strip()]
+        valid = [t for t in raw_tokens if t.lower() not in _STOPWORDS]
+        multi_char = [t for t in valid if len(t) > 1]
+        # 优先使用多字词；若无多字词，兜底保留中文单字
+        tokens = multi_char if multi_char else [
+            t for t in valid if len(t) == 1 and "\u4e00" <= t <= "\u9fff"
+        ]
         if not tokens:
             return []
-        
-#        if not segmented.strip():
-#            return []
-# safe = segmented.replace('"', '""')
 
-        match_str = " AND ".join('"' + t.replace('"', '""') + '"' for t in tokens)        
+        match_str = " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)        
         try:
             rows = self._conn.execute(
                 """
@@ -189,21 +201,35 @@ class HistoryStore:
             (message_id, model, int(arr.shape[0]), arr.tobytes()),
         )
         self._conn.commit()
-        self._embedding_cache = None  # 使缓存失效
+        self._embedding_cache.clear()  # 使缓存失效
 
-    def get_embedding_map(self) -> dict[int, np.ndarray]:
-        """加载全部向量 {message_id: vec},结果缓存(写入时失效)。"""
-        if getattr(self, "_embedding_cache", None) is None:
+    def get_embedding_map(
+        self, model: Optional[str] = None, dim: Optional[int] = None
+    ) -> dict[int, np.ndarray]:
+        """按可选 (model, dim) 过滤并加载向量 {message_id: vec}，结果缓存。"""
+        cache_key = (model, dim)
+        if cache_key not in self._embedding_cache:
+            conditions: list[str] = []
+            params: list[object] = []
+            if model is not None:
+                conditions.append("model = ?")
+                params.append(model)
+            if dim is not None:
+                conditions.append("dim = ?")
+                params.append(dim)
+            where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
             rows = self._conn.execute(
-                "SELECT message_id, dim, embedding FROM message_embeddings"
+                f"SELECT message_id, dim, embedding FROM message_embeddings {where}",
+                params,
             ).fetchall()
             cache: dict[int, np.ndarray] = {}
             for r in rows:
-                cache[r["message_id"]] = np.frombuffer(
-                    r["embedding"], dtype=np.float32
-                ).reshape(-1)
-            self._embedding_cache = cache
-        return self._embedding_cache
+                vec = np.frombuffer(r["embedding"], dtype=np.float32).reshape(-1)
+                if dim is not None and vec.shape[0] != dim:
+                    continue
+                cache[r["message_id"]] = vec
+            self._embedding_cache[cache_key] = cache
+        return self._embedding_cache[cache_key]
 
     def get_embedding_model_map(self) -> dict[int, str]:
         """每条向量由哪个后端生成 {message_id: model},用于跨后端回填判断。"""
@@ -212,18 +238,23 @@ class HistoryStore:
         ).fetchall()
         return {r["message_id"]: r["model"] for r in rows}
 
-    def dense_search(self, query_vec: np.ndarray, top_k: int = 10) -> list[dict]:
+    def dense_search(
+        self, query_vec: np.ndarray, top_k: int = 10, model: Optional[str] = None
+    ) -> list[dict]:
         """稠密检索:全表余弦相似度(top-k)。向量应已 L2 归一化,cos = 点积。
 
-        个人规模(<数万条)用 numpy 暴力扫描足够快;数据量大后可换 faiss/hnswlib。
+        按 (model, dim) 严格隔离，防止跨后端混存导致 np.stack 维度崩溃。
         """
-        emap = self.get_embedding_map()
+        q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+        if q.size == 0 or float(np.linalg.norm(q)) == 0.0:
+            return []
+
+        emap = self.get_embedding_map(model=model, dim=int(q.shape[0]))
         if not emap:
             return []
 
         ids = np.array(list(emap.keys()), dtype=np.int64)
         mat = np.stack(list(emap.values())).astype(np.float32)  # (n, dim)
-        q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
         scores = mat @ q
 
         k = min(top_k, len(ids))

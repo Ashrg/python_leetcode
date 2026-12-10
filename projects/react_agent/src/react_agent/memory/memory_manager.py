@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Optional
 
@@ -5,6 +7,7 @@ from openai import OpenAI
 
 from react_agent.memory.embedder import EmbeddingProvider, get_embedder
 from react_agent.memory.history_store import HistoryStore
+from react_agent.tools.file_guard import atomic_write_text
 
 # USER.md 模板
 _USER_MD_TEMPLATE = """\
@@ -44,6 +47,11 @@ MEMORY_SEARCH_PROMPT = (
     "以下是从历史对话中检索到的一些记录，但它们的相关性存疑——"
     "可能是字面匹配到关键词，实际对解决当前问题没有帮助。\n\n"
 
+    "【时间先后原则（极其重要）】\n"
+    "每条历史记录前都标有时间戳（created_at）。"
+    "当新旧记录存在冲突、或同一配置/方案/偏好发生过修改时，"
+    "必须以最新时间的记录为准，不要采信已过时的旧记录（必要时可简述变更过程）。\n\n"
+
     "请按以下顺序判断，每个维度独立评估：\n\n"
 
     "0. 【事实性回忆】\n"
@@ -74,7 +82,7 @@ MEMORY_SEARCH_PROMPT = (
     "   「当前检索记录与问题无实质关联」\n"
     "   不要为了'总得写点什么'而拼凑无关信息。\n\n"
 
-    "输出格式：只输出有实质内容的维度（1-4），每个维度用一两句话。"
+    "输出格式：只输出有实质内容的维度（0-4），每个维度用一两句话。"
     "如果没有实质内容，只输出第5条的结论。"
     "不要开场白，不要解释你的判断过程。"
 )
@@ -115,6 +123,8 @@ class MemoryManager:
         # Layer 1: 上下文压缩
         self.compression_count = 0       # 本 session 压缩次数 输出日志用
         self._current_summary = ""       # 当前累积的压缩摘要
+        self.last_prompt_tokens: Optional[int] = None
+        self._last_measured_msg_count: int = 0
 
         # Layer 2: 历史检索(稀疏 FTS5 + 稠密向量)
         self.history_store = HistoryStore(history_db_path)
@@ -166,13 +176,30 @@ class MemoryManager:
         return total_chars // 2
 
 
-    #压缩判断函数 根据token数估算
+    def update_token_usage(self, prompt_tokens: int, message_count: int = 0) -> None:
+        """记录最近一次 API 返回的真实 prompt_tokens 及其对应的消息数。"""
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            self.last_prompt_tokens = prompt_tokens
+            self._last_measured_msg_count = max(0, message_count)
+
+    def current_token_count(self, messages: list[dict]) -> int:
+        """优先基于 API 返回的真实 prompt_tokens 统计上下文大小，缺失时回退到字符估算。"""
+        if self.last_prompt_tokens is not None:
+            delta_messages = (
+                messages[self._last_measured_msg_count:]
+                if len(messages) > self._last_measured_msg_count
+                else []
+            )
+            return self.last_prompt_tokens + self.estimate_tokens(delta_messages)
+        return self.estimate_tokens(messages)
+
+    #压缩判断函数 优先使用 API 返回的 token 统计
     def should_compress(self, messages: list[dict]) -> bool:
         """判断是否需要触发压缩。"""
-        return self.estimate_tokens(messages) > self.max_context_tokens
+        return self.current_token_count(messages) > self.max_context_tokens
 
 
-    def compress(self, messages: list[dict]) -> tuple[str, list[dict]]:
+    def compress(self, messages: list[dict]) -> tuple[list[dict], int]:
         """
         将消息列表中的旧消息压缩为摘要。
 
@@ -180,9 +207,7 @@ class MemoryManager:
         其余消息交给 LLM 生成结构化摘要。
 
         返回:
-            (summary_text, recent_messages)
-            - summary_text: 包含历史压缩信息和新一轮旧消息的全新摘要
-            - recent_messages: 保留的最近消息列表（含 system message）
+            (rebuilt_messages, compression_count)
         """
         # 分离 system message（始终保留）
         system_msg = messages[0] if messages and messages[0]["role"] == "system" else None
@@ -192,10 +217,16 @@ class MemoryManager:
         body_messages = messages[1:] if system_msg else messages
 
         if len(body_messages) <= self.keep_recent_messages:
-            return self._current_summary, messages
+            return messages, self.compression_count
 
-        #分离要压缩的上下文old_messages与保留的上下文recent_messages
+        # 分离要压缩的上下文old_messages与保留的上下文recent_messages
+        # 保护 assistant(tool_calls) 与其后续 tool 结果不被切分拆散
         split_point = len(body_messages) - self.keep_recent_messages
+        while split_point > 0 and body_messages[split_point].get("role") == "tool":
+            split_point -= 1
+        if split_point <= 0:
+            return messages, self.compression_count
+
         old_messages = body_messages[:split_point]
         recent_messages = body_messages[split_point:]
 
@@ -218,16 +249,19 @@ class MemoryManager:
         self._current_summary = new_summary
         self.compression_count += 1
 
-        # 构建伪对话摘要
+        # 构建伪对话摘要（必须将 new_summary 真正写入上下文）
         memory_node = [
             {
                 "role": "user",
-                "content": "[系统自动提示:由于对话过长,早期的聊天折叠为以下摘要。请仔细阅读作为上下文背景]"
+                "content": (
+                    "[系统自动提示:由于对话过长,早期的聊天折叠为以下摘要。请仔细阅读作为上下文背景]\n\n"
+                    f"{new_summary}"
+                ),
             },
             {
                 "role": "assistant",
-                "content": "[系统自动回复: 收到指令我已经读取并牢记了上述历史背景摘要，将结合这些信息继续为您服务。请问现在需要我做什么]"
-            }
+                "content": "[系统自动回复: 收到指令我已经读取并牢记了上述历史背景摘要，将结合这些信息继续为您服务。请问现在需要我做什么]",
+            },
         ]
         
         
@@ -239,8 +273,12 @@ class MemoryManager:
         
         #memory_node 和 recent_messages均为列表 用extend 添加
         rebuilt.extend(memory_node)
-        rebuilt.extend(recent_messages) 
-        
+        rebuilt.extend(recent_messages)
+
+        # 压缩后上下文已重塑，重置旧的 API token 计数等待下次 API 响应刷新
+        self.last_prompt_tokens = None
+        self._last_measured_msg_count = 0
+
         return rebuilt, self.compression_count
 
     #调用llm压缩上下文
@@ -346,7 +384,7 @@ class MemoryManager:
             try:
                 query_vec = self.embedder.embed_query(user_input)
                 dense_hits = self.history_store.dense_search(
-                    query_vec, top_k=self.embed_top_k
+                    query_vec, top_k=self.embed_top_k, model=self.embedder.name
                 )
             except Exception as e:  # noqa: BLE001 — 稠密路失败不阻塞稀疏路
                 print(f"[记忆系统] 稠密检索失败,仅用稀疏路: {e}")
@@ -383,7 +421,11 @@ class MemoryManager:
         # 5) LLM 压缩为结构化摘要(兼作相关性过滤)
         recalled = self._summarize_recalled(all_messages, user_input)
 
-        if not recalled or recalled.strip() in ("无", "無", "无。", "N/A", "无相关信息"):
+        if (
+            not recalled
+            or "当前检索记录与问题无实质关联" in recalled
+            or recalled.strip() in ("无", "無", "无。", "N/A", "无相关信息")
+        ):
             self._recalled_text = ""
             print("[记忆系统] 检索结果与当前问题不相关，跳过注入")
             return ""
@@ -448,7 +490,9 @@ class MemoryManager:
             if content:
                 tool = msg.get("tool_name")
                 tag = f"{role}:{tool}" if tool else role
-                lines.append(f"[{tag}] {content[:500]}")  # 单条截断防过长
+                created_at = msg.get("created_at") or ""
+                prefix = f"{created_at} {tag}" if created_at else tag
+                lines.append(f"[{prefix}] {content[:500]}")  # 单条截断防过长
         context_text = "\n".join(lines)
 
         try:
@@ -487,8 +531,7 @@ class MemoryManager:
         """读取 USER.md，文件不存在时自动创建模板。"""
         path = Path(user_md_path)
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(_USER_MD_TEMPLATE, encoding="utf-8")
+            atomic_write_text(path, _USER_MD_TEMPLATE, encoding="utf-8")
         return path.read_text(encoding="utf-8")
 
     def get_long_term_memory(self) -> str:

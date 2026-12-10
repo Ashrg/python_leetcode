@@ -31,3 +31,6 @@ projects/react_agent/*.md
 !projects/react_agent/revised.md
 projects/react_agent/test/
 projects/react_agent/*test*.py
+
+# Local upload script
+upload.py

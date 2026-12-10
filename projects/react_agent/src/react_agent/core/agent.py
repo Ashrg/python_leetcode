@@ -1,11 +1,13 @@
-import json
+from __future__ import annotations
+
 from datetime import datetime
+from typing import Optional
 
 from openai import OpenAI
 
-from react_agent.memory.memory_manager import MemoryManager
 from react_agent.config import (
     API_KEY,
+    BASE_URL,
     COMPRESSION_MODEL,
     EMBED_BACKEND,
     EMBED_DIM,
@@ -16,22 +18,29 @@ from react_agent.config import (
     HISTORY_DB_PATH,
     KEEP_RECENT_MESSAGES,
     MAX_CONTEXT_TOKENS,
+    MODEL_NAME,
     NEIGHBOR_WINDOW,
     RETRIEVAL_MODEL,
     RRF_K,
     SEARCH_TOP_K,
     USER_MD_PATH,
-    BASE_URL,
-    MODEL_NAME,
 )
+from react_agent.memory.memory_manager import MemoryManager
 from react_agent.tools.tools import Tool
 
 
 class Agent:
 
-    def __init__(self, tools, memory_manager=None):
-        self.client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+    def __init__(
+        self,
+        tools,
+        memory_manager=None,
+        client: Optional[OpenAI] = None,
+        max_iterations: int = 15,
+    ):
+        self.client = client or OpenAI(api_key=API_KEY, base_url=BASE_URL)
         self.model_name = MODEL_NAME
+        self.max_iterations = max(1, max_iterations)
 
         #tools 模块
         self.tools: dict[str, Tool] = {tool.name: tool for tool in tools}
@@ -65,7 +74,9 @@ class Agent:
         # 基础 system prompt（长期记忆由 main.py 在 session 启动时注入，一个session中只注入一次） 
         self._system_prompt = (
             "你是一个得力的 AI 助手。遵循 ReAct 工作流程。\n"
-            "你可以使用工具来读写文件、管理长期记忆。\n"
+            "你可以使用工具来读写文件、执行 bash 命令、按需检索历史对话（search_history）、以及管理长期记忆（manage_user_memory）。\n"
+            "当用户提到之前做过的事、要求回忆过往讨论或引用当前上下文里没有的旧信息时，"
+            "请主动调用 search_history 检索历史记录；平时无需调用。\n"
             "当你发现用户表达了偏好、使用了特定的技术栈或项目结构、"
             "或告知了值得跨会话保留的信息时，请主动调用 manage_user_memory 记录。"
         )
@@ -73,6 +84,11 @@ class Agent:
         self.messages: list[dict] = [
             {"role": "system", "content": self._system_prompt}
         ]
+
+    def register_tool(self, tool: Tool) -> None:
+        """动态注册一个工具并刷新 tool_schemas。"""
+        self.tools[tool.name] = tool
+        self.tool_schemas = [t.get_openai_schema() for t in self.tools.values()]
     
     def close(self):
         self.memory.history_store.close()
@@ -86,36 +102,28 @@ class Agent:
             self.messages, count = self.memory.compress(self.messages)
             print(f"[记忆系统] 上下文已压缩,为本次对话第{count}轮压缩")
 
-        #   Layer 2：历史检索召回
-
-        if self.memory.should_retrieve(user_input):
-            recalled = self.memory.retrieve_from_history(user_input)
-            if recalled:
-                print(f"[记忆系统] 历史检索召回完成，长度 ≈ {len(recalled)} 字符")
-        else:
-            self.memory._recalled_text = ""
-
-        if self.memory._recalled_text:
-            augmented_input = (
-                f"## 相关历史记录\n\n{self.memory._recalled_text}\n\n"
-                f"## 用户当前输入\n\n{user_input}"
-            )
-        else:
-            augmented_input = user_input
-
-        self.messages.append({"role": "user", "content": augmented_input})
+        # 持久化原始用户输入，保持上下文前缀纯净
+        # 历史检索已改为工具 search_history，由主 Agent 按需自主调用（平时 0 额外延迟、0 误召回）
+        self.messages.append({"role": "user", "content": user_input})
         msg_id = self.memory.history_store.insert(self.session_id, "user", user_input)  # 存原始输入
         self.memory.embed_message(msg_id, "user", user_input)
 
-       
+        # 有界 ReAct 循环
+        for _ in range(self.max_iterations):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model_name,
+                    messages=self.messages,
+                    tools=self.tool_schemas,
+                )
+            except Exception as exc:  # noqa: BLE001 — API 异常转为可读提示，不崩溃退出
+                return f"错误：调用模型接口失败（{type(exc).__name__}: {exc}）"
 
-        # ReAct 循环
-        while True:
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=self.messages,
-                tools=self.tool_schemas,
-            )
+            usage = getattr(response, "usage", None)
+            prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+            if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+                self.memory.update_token_usage(prompt_tokens, len(self.messages))
+
             choice = response.choices[0]
 
             if choice.finish_reason == "stop":
@@ -131,13 +139,11 @@ class Agent:
 
                 for tc in tool_calls:
                     tool_name = tc.function.name
-                    tool_args = json.loads(tc.function.arguments)
-
                     tool = self.tools.get(tool_name)
                     if tool is None:
                         result = f"错误：未知工具 {tool_name}"
                     else:
-                        result = tool.execute(**tool_args)
+                        result = tool.safe_execute(tc.function.arguments)
 
                     self.messages.append({
                         "role": "tool",
@@ -154,3 +160,11 @@ class Agent:
                 msg_id = self.memory.history_store.insert(self.session_id, "assistant", reply)
                 self.memory.embed_message(msg_id, "assistant", reply)
                 return reply
+
+        timeout_reply = (
+            f"已达到单轮最大推理步数上限（{self.max_iterations} 步），已安全中止当前任务。"
+        )
+        self.messages.append({"role": "assistant", "content": timeout_reply})
+        msg_id = self.memory.history_store.insert(self.session_id, "assistant", timeout_reply)
+        self.memory.embed_message(msg_id, "assistant", timeout_reply)
+        return timeout_reply
