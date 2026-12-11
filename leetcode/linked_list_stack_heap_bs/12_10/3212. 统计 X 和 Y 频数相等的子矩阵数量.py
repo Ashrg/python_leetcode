@@ -32,7 +32,7 @@ class Solution:
         
         return ans
     
-#优化 与前几题类似 换成一维列计数 + 行内累加
+#优化 与前几题类似 换成一维列计数 + 行内累加  
 class Solution1D:
     def numberOfSubmatrices(self, grid: list[list[str]]) -> int:
         n = len(grid[0])
