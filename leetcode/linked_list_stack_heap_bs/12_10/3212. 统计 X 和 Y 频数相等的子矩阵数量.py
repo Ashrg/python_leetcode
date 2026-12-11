@@ -25,8 +25,8 @@ class Solution:
         ans = 0
         for i,row in enumerate(grid):
             for j, x in enumerate(row):
-                s_x[i + 1][j + 1] = s_x[i + 1][j] + s_x[i][j + 1] - s_x[i][j]  + 1 if x == "X" else 0
-                s_y[i + 1][j + 1] = s_y[i + 1][j] + s_y[i][j + 1] - s_y[i][j]  + 1 if x == "Y" else 0
+                s_x[i + 1][j + 1] = s_x[i + 1][j] + s_x[i][j + 1] - s_x[i][j]  + (1 if x == "X" else 0)
+                s_y[i + 1][j + 1] = s_y[i + 1][j] + s_y[i][j + 1] - s_y[i][j]  + (1 if x == "Y" else 0)
                 if s_x[i+1][j+1] > 0 and s_x[i+1][j+1] == s_y[i+1][j+1]:
                     ans += 1
         

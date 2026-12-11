@@ -453,6 +453,8 @@ class BashTool(Tool):
             work_dir = str(dir_path)
 
         try:
+            #subprocess python内置标准库 启动一个应用或子进程 p = subprocess.Popen(["open", "-a", "Calculator"])
+            #os.system 底层封装c/c++的system 无法拿到输出内容 以及 缺少timeout超时参数等缺陷
             proc = subprocess.run(
                 ["bash", "-c", cmd],
                 cwd=work_dir,
@@ -460,6 +462,7 @@ class BashTool(Tool):
                 text=True,
                 timeout=timeout,
                 errors="replace",
+                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             parts = [f"错误：命令执行超时（>{timeout}s）。"]
