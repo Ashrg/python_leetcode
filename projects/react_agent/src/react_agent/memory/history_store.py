@@ -33,8 +33,15 @@ CREATE TABLE IF NOT EXISTS messages (
     content           TEXT NOT NULL,
     content_segmented TEXT NOT NULL DEFAULT '',
     tool_name         TEXT,
+    tool_call_id      TEXT,
+    tool_calls_json   TEXT,
+    is_archived       INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- 关键复合索引：加速邻居查询、时间排序与会话恢复
+CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 
 -- 稠密向量(语义检索):每条被嵌入消息一个向量,BLOB 存 float32 bytes
 CREATE TABLE IF NOT EXISTS message_embeddings (
@@ -77,8 +84,27 @@ class HistoryStore:
         # 迁移清理：旧版 messages_ad 触发器存在列名笔误，先删再重建
         self._conn.execute("DROP TRIGGER IF EXISTS messages_ad;")
         self._conn.executescript(_DDL)
+        self._migrate_schema()
         self._conn.commit()
         self._embedding_cache: dict[tuple[Optional[str], Optional[int]], dict[int, np.ndarray]] = {}
+
+    def _migrate_schema(self) -> None:
+        """向后兼容迁移旧库：补齐新增列与索引。"""
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        migrations = (
+            ("tool_call_id", "ALTER TABLE messages ADD COLUMN tool_call_id TEXT"),
+            ("tool_calls_json", "ALTER TABLE messages ADD COLUMN tool_calls_json TEXT"),
+            (
+                "is_archived",
+                "ALTER TABLE messages ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
+            ),
+        )
+        for col_name, ddl in migrations:
+            if col_name not in cols:
+                self._conn.execute(ddl)
 
     # ---- 中文分词 ----
 
@@ -97,16 +123,30 @@ class HistoryStore:
         role: str,
         content: str,
         tool_name: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
+        tool_calls_json: Optional[str] = None,
     ) -> int:
         """插入一条消息，返回主键自增id。content_segmented 自动分词。"""
         segmented = self.segment(content)
         cur = self._conn.execute(
-            "INSERT INTO messages (session_id, role, content, content_segmented, tool_name) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (session_id, role, content, segmented, tool_name),
+            "INSERT INTO messages "
+            "(session_id, role, content, content_segmented, tool_name, tool_call_id, tool_calls_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_id, role, content, segmented, tool_name, tool_call_id, tool_calls_json),
         )
         self._conn.commit()
         return cur.lastrowid
+
+    def get_messages_created_at(self, message_ids: list[int]) -> dict[int, str]:
+        """批量查询消息创建时间，用于检索结果时间衰减加权。"""
+        if not message_ids:
+            return {}
+        placeholders = ",".join("?" for _ in message_ids)
+        rows = self._conn.execute(
+            f"SELECT id, created_at FROM messages WHERE id IN ({placeholders})",
+            message_ids,
+        ).fetchall()
+        return {int(r["id"]): str(r["created_at"] or "") for r in rows}
 
     # --- 全文搜索 ----
 
@@ -191,17 +231,25 @@ class HistoryStore:
     # ---- 稠密向量存取(语义检索)----
 
     def save_embedding(self, message_id: int, vec: np.ndarray, model: str) -> None:
-        """保存一条消息的向量(BLOB = float32 bytes),重复写入覆盖。"""
-        arr = np.asarray(vec, dtype=np.float32)
+        """保存一条消息的向量(BLOB = float32 bytes),重复写入覆盖，并增量更新内存缓存。"""
+        arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+        arr_dim = int(arr.shape[0])
         self._conn.execute(
             "INSERT INTO message_embeddings (message_id, model, dim, embedding) "
             "VALUES (?, ?, ?, ?) "
             "ON CONFLICT(message_id) DO UPDATE SET model=excluded.model, "
             "dim=excluded.dim, embedding=excluded.embedding",
-            (message_id, model, int(arr.shape[0]), arr.tobytes()),
+            (message_id, model, arr_dim, arr.tobytes()),
         )
         self._conn.commit()
-        self._embedding_cache.clear()  # 使缓存失效
+        # 增量更新已加载的缓存分片，避免清空全表缓存
+        for (cached_model, cached_dim), cache in self._embedding_cache.items():
+            model_ok = cached_model is None or cached_model == model
+            dim_ok = cached_dim is None or cached_dim == arr_dim
+            if model_ok and dim_ok:
+                cache[message_id] = arr.copy()
+            else:
+                cache.pop(message_id, None)
 
     def get_embedding_map(
         self, model: Optional[str] = None, dim: Optional[int] = None
@@ -239,7 +287,11 @@ class HistoryStore:
         return {r["message_id"]: r["model"] for r in rows}
 
     def dense_search(
-        self, query_vec: np.ndarray, top_k: int = 10, model: Optional[str] = None
+        self,
+        query_vec: np.ndarray,
+        top_k: int = 10,
+        model: Optional[str] = None,
+        min_score: float = 0.0,
     ) -> list[dict]:
         """稠密检索:全表余弦相似度(top-k)。向量应已 L2 归一化,cos = 点积。
 
@@ -262,6 +314,7 @@ class HistoryStore:
         return [
             {"id": int(ids[i]), "score": float(scores[i])}
             for i in order
+            if float(scores[i]) >= min_score
         ]
 
     def embedding_count(self) -> int:

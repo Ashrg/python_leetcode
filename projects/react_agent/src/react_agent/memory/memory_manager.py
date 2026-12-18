@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -8,6 +11,19 @@ from openai import OpenAI
 from react_agent.memory.embedder import EmbeddingProvider, get_embedder
 from react_agent.memory.history_store import HistoryStore
 from react_agent.tools.file_guard import atomic_write_text
+
+_ARCHIVED_TOOL_PREFIX = "[已归档工具输出:"
+
+
+@dataclass(frozen=True)
+class CompactionReport:
+    """一次上下文预算检查/压缩的结果报告。"""
+
+    level: str  # "none" | "micro" | "summary" | "emergency"
+    tokens_before: int
+    tokens_after: int
+    archived_tool_count: int = 0
+    summary_round: int = 0
 
 # USER.md 模板
 _USER_MD_TEMPLATE = """\
@@ -113,12 +129,29 @@ class MemoryManager:
         embed_tool_results: bool = False,      # 是否嵌入工具结果
         # 长期记忆配置
         user_md_path: str = "./memory/USER.md",
+        # 分级压缩与检索调优参数
+        micro_compact_ratio: float = 0.65,
+        summary_compact_ratio: float = 0.80,
+        emergency_trim_ratio: float = 0.94,
+        keep_recent_tool_results: int = 4,
+        micro_compact_min_chars: int = 400,
+        min_dense_score: Optional[float] = None,
+        recency_decay_lambda: float = 0.03,
+        max_recall_chars: int = 8000,
     ) -> None:
 
         self.client = client
         self.model_name = model_name
         self.max_context_tokens = max_context_tokens
         self.keep_recent_messages = keep_recent_messages
+        self.micro_compact_ratio = micro_compact_ratio
+        self.summary_compact_ratio = summary_compact_ratio
+        self.emergency_trim_ratio = emergency_trim_ratio
+        self.keep_recent_tool_results = max(0, keep_recent_tool_results)
+        self.micro_compact_min_chars = max(50, micro_compact_min_chars)
+        self.min_dense_score = min_dense_score
+        self.recency_decay_lambda = max(0.0, recency_decay_lambda)
+        self.max_recall_chars = max(500, max_recall_chars)
 
         # Layer 1: 上下文压缩
         self.compression_count = 0       # 本 session 压缩次数 输出日志用
@@ -197,6 +230,169 @@ class MemoryManager:
     def should_compress(self, messages: list[dict]) -> bool:
         """判断是否需要触发压缩。"""
         return self.current_token_count(messages) > self.max_context_tokens
+
+    def micro_compact_tool_outputs(
+        self, messages: list[dict]
+    ) -> tuple[list[dict], int]:
+        """Level 1 微压缩（零 LLM 开销）：将较旧的超长 tool 输出替换为轻量归档占位符。"""
+        tool_indices = [
+            idx for idx, msg in enumerate(messages) if msg.get("role") == "tool"
+        ]
+        if len(tool_indices) <= self.keep_recent_tool_results:
+            return messages, 0
+
+        compactable_indices = (
+            set(tool_indices[: len(tool_indices) - self.keep_recent_tool_results])
+            if self.keep_recent_tool_results > 0
+            else set(tool_indices)
+        )
+
+        archived_count = 0
+        rebuilt: list[dict] = []
+        for idx, msg in enumerate(messages):
+            if idx in compactable_indices:
+                content = msg.get("content", "")
+                if (
+                    isinstance(content, str)
+                    and len(content) > self.micro_compact_min_chars
+                    and not content.startswith(_ARCHIVED_TOOL_PREFIX)
+                ):
+                    new_msg = dict(msg)
+                    new_msg["content"] = (
+                        f"{_ARCHIVED_TOOL_PREFIX} 原长 {len(content)} 字符，"
+                        "已存入历史库，如需查看细节可调用 search_history]"
+                    )
+                    rebuilt.append(new_msg)
+                    archived_count += 1
+                    continue
+            rebuilt.append(msg)
+
+        if archived_count > 0:
+            # 内容体积已变化，重置上次 prompt_tokens 等待下次 API 返回刷新
+            self.last_prompt_tokens = None
+            self._last_measured_msg_count = 0
+
+        return rebuilt, archived_count
+
+    def _emergency_trim(self, messages: list[dict]) -> list[dict]:
+        """Level 3 紧急硬截断兜底：保留 system + 摘要 + 最近少量完整消息并截断单条超大内容。"""
+        system_msg = messages[0] if messages and messages[0].get("role") == "system" else None
+        body = messages[1:] if system_msg else list(messages)
+
+        keep_tail = max(2, min(4, self.keep_recent_messages))
+        if len(body) > keep_tail:
+            split_point = len(body) - keep_tail
+            while split_point > 0 and body[split_point].get("role") == "tool":
+                split_point -= 1
+            tail = body[split_point:]
+        else:
+            tail = body
+
+        # 单条消息硬截断上限（防止单条巨型输出导致仍超窗）
+        per_msg_char_cap = max(400, self.max_context_tokens // 2)
+        trimmed_tail: list[dict] = []
+        for msg in tail:
+            content = msg.get("content", "")
+            if isinstance(content, str) and len(content) > per_msg_char_cap:
+                new_msg = dict(msg)
+                new_msg["content"] = (
+                    f"{content[:per_msg_char_cap]}\n... [紧急截断，原长 {len(content)} 字符]"
+                )
+                trimmed_tail.append(new_msg)
+            else:
+                trimmed_tail.append(msg)
+
+        rebuilt: list[dict] = []
+        if system_msg:
+            rebuilt.append(system_msg)
+        if self._current_summary:
+            rebuilt.extend([
+                {
+                    "role": "user",
+                    "content": (
+                        "[系统自动提示:由于对话过长,早期的聊天折叠为以下摘要。请仔细阅读作为上下文背景]\n\n"
+                        f"{self._current_summary}"
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "[系统自动回复: 收到指令我已经读取并牢记了上述历史背景摘要，将结合这些信息继续为您服务。请问现在需要我做什么]",
+                },
+            ])
+        rebuilt.extend(trimmed_tail)
+
+        self.last_prompt_tokens = None
+        self._last_measured_msg_count = 0
+        return rebuilt
+
+    def ensure_within_budget(
+        self,
+        messages: list[dict],
+        *,
+        force_summary: bool = False,
+    ) -> tuple[list[dict], CompactionReport]:
+        """三级压缩漏斗：Level 1 微压缩 → Level 2 增量摘要 → Level 3 紧急硬截断。"""
+        tokens_before = self.current_token_count(messages)
+        limit = self.max_context_tokens
+        if limit <= 0:
+            return messages, CompactionReport("none", tokens_before, tokens_before)
+
+        archived_count = 0
+        current_msgs = messages
+        current_tokens = tokens_before
+
+        # Level 1: 零成本微压缩（清理旧的冗长 tool result）
+        if force_summary or current_tokens > limit * self.micro_compact_ratio:
+            current_msgs, archived_count = self.micro_compact_tool_outputs(current_msgs)
+            if archived_count > 0:
+                current_tokens = self.current_token_count(current_msgs)
+                if not force_summary and current_tokens <= limit * self.summary_compact_ratio:
+                    return current_msgs, CompactionReport(
+                        level="micro",
+                        tokens_before=tokens_before,
+                        tokens_after=current_tokens,
+                        archived_tool_count=archived_count,
+                    )
+
+        # Level 2: LLM 增量结构化摘要
+        did_summary = False
+        if force_summary or current_tokens > limit * self.summary_compact_ratio:
+            prev_round = self.compression_count
+            current_msgs, new_round = self.compress(current_msgs)
+            did_summary = new_round > prev_round
+            current_tokens = self.current_token_count(current_msgs)
+            if did_summary and current_tokens <= limit * self.emergency_trim_ratio:
+                return current_msgs, CompactionReport(
+                    level="summary",
+                    tokens_before=tokens_before,
+                    tokens_after=current_tokens,
+                    archived_tool_count=archived_count,
+                    summary_round=new_round,
+                )
+
+        # Level 3: 极端兜底（如单条输出过大或无法切分消息时）
+        if current_tokens > limit * self.emergency_trim_ratio or (
+            force_summary and not did_summary and archived_count == 0
+        ):
+            current_msgs = self._emergency_trim(current_msgs)
+            current_tokens = self.current_token_count(current_msgs)
+            return current_msgs, CompactionReport(
+                level="emergency",
+                tokens_before=tokens_before,
+                tokens_after=current_tokens,
+                archived_tool_count=archived_count,
+                summary_round=self.compression_count,
+            )
+
+        if archived_count > 0:
+            return current_msgs, CompactionReport(
+                level="micro",
+                tokens_before=tokens_before,
+                tokens_after=current_tokens,
+                archived_tool_count=archived_count,
+            )
+
+        return current_msgs, CompactionReport("none", tokens_before, current_tokens)
 
 
     def compress(self, messages: list[dict]) -> tuple[list[dict], int]:
@@ -341,55 +537,34 @@ class MemoryManager:
 
  # ------------------- 历史索引与检索召回 ---------------------------#
 
-
-    def should_retrieve(self, user_input: str) -> bool:
-        """快速 LLM 判断：当前输入是否需要检索历史记录。"""
-        # 没有历史记录时不检索
-        if self.history_store.message_count() == 0:
-            return False
-
-        try:
-            response = self.client.chat.completions.create(
-                model=self.retrieval_model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "你是一个检索判断器。判断用户的问题是否需要检索"
-                            "历史对话记录才能准确回答。"
-                            "需要查历史的情况：用户提到了之前做过的事、"
-                            "要求回忆或延续之前的讨论、引用了不清楚的上下文。"
-                            "不需要查历史的情况：新话题、通用知识问答、"
-                            "简单的文件操作。"
-                            "只回复 yes 或 no，不要解释。",
-                    },
-                    {"role": "user", "content": f"用户输入：{user_input}\n\n需要检索历史吗？"},
-                ],
-                max_tokens=100,
-            )
-            answer = (response.choices[0].message.content or "").strip().lower()
-            print(f"[记忆系统] 检索判断: user_input='{user_input[:30]}...' → answer='{answer}'")
-            return answer.startswith("yes")
-        except Exception:
-            # 判断失败时不检索
-            return False
+    def _effective_min_dense_score(self) -> float:
+        """按当前嵌入后端选择合理的余弦相似度下限，过滤低相关性噪声。"""
+        if self.min_dense_score is not None:
+            return self.min_dense_score
+        if self.embedder.name == "BgeEmbedder":
+            return 0.35
+        return 0.05
 
     def retrieve_from_history(self, user_input: str) -> str:
-        """混合检索:稀疏(FTS5)+ 稠密(向量) → RRF 融合 → 邻居窗口 → LLM 压缩。"""
+        """混合检索:稀疏(FTS5)+ 稠密(向量) → RRF 融合(含时间衰减) → 邻居窗口 → LLM 压缩。"""
         # 1) 稀疏路:FTS5 关键词检索
         sparse_hits = self.history_store.search(user_input, limit=self.search_top_k)
 
-        # 2) 稠密路:向量语义检索
+        # 2) 稠密路:向量语义检索（带相关性阈值过滤）
         dense_hits: list[dict] = []
         if self.embedder.available():
             try:
                 query_vec = self.embedder.embed_query(user_input)
                 dense_hits = self.history_store.dense_search(
-                    query_vec, top_k=self.embed_top_k, model=self.embedder.name
+                    query_vec,
+                    top_k=self.embed_top_k,
+                    model=self.embedder.name,
+                    min_score=self._effective_min_dense_score(),
                 )
             except Exception as e:  # noqa: BLE001 — 稠密路失败不阻塞稀疏路
                 print(f"[记忆系统] 稠密检索失败,仅用稀疏路: {e}")
 
-        # 3) RRF 融合两路排序,取 top-N
+        # 3) RRF 融合两路排序(带轻量时间衰减),取 top-N
         fused = self._rrf_fuse(sparse_hits, dense_hits, top_n=self.search_top_k)
         if not fused:
             print("[记忆系统] 历史检索无结果")
@@ -434,22 +609,50 @@ class MemoryManager:
         self._recalled_text = recalled
         return recalled
 
+    @staticmethod
+    def _recency_weight(created_at: str, decay_lambda: float) -> float:
+        """新鲜度因子：0.8 + 0.2 * exp(-λ * age_days)，旧记录保底 0.8，新记录最高 1.0。"""
+        if not created_at or decay_lambda <= 0.0:
+            return 1.0
+        try:
+            dt = datetime.strptime(created_at[:19], "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc
+            )
+            age_days = max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+            return 0.8 + 0.2 * math.exp(-decay_lambda * age_days)
+        except ValueError:
+            return 1.0
+
     def _rrf_fuse(
         self,
         sparse_hits: list[dict],
         dense_hits: list[dict],
         top_n: int,
     ) -> list[dict]:
-        """Reciprocal Rank Fusion:score = Σ 1/(k + rank)。
-
-        只按"两路各自的排名"合并,不需要跨引擎的分数可比性。
-        """
+        """Reciprocal Rank Fusion + 轻量时间衰减：score = (Σ 1/(k + rank)) * recency_weight。"""
         k = self.rrf_k
         scores: dict[int, float] = {}
+        created_map: dict[int, str] = {}
         for rank, hit in enumerate(sparse_hits):
-            scores[hit["id"]] = scores.get(hit["id"], 0.0) + 1.0 / (k + rank + 1)
+            mid = hit["id"]
+            scores[mid] = scores.get(mid, 0.0) + 1.0 / (k + rank + 1)
+            if hit.get("created_at"):
+                created_map[mid] = hit["created_at"]
         for rank, hit in enumerate(dense_hits):
-            scores[hit["id"]] = scores.get(hit["id"], 0.0) + 1.0 / (k + rank + 1)
+            mid = hit["id"]
+            scores[mid] = scores.get(mid, 0.0) + 1.0 / (k + rank + 1)
+            if hit.get("created_at"):
+                created_map[mid] = hit["created_at"]
+
+        missing_ids = [mid for mid in scores if mid not in created_map]
+        if missing_ids and self.recency_decay_lambda > 0.0:
+            created_map.update(self.history_store.get_messages_created_at(missing_ids))
+
+        if self.recency_decay_lambda > 0.0:
+            for mid in list(scores.keys()):
+                scores[mid] *= self._recency_weight(
+                    created_map.get(mid, ""), self.recency_decay_lambda
+                )
 
         ranked = sorted(scores.items(), key=lambda kv: -kv[1])
         return [{"id": mid, "score": sc} for mid, sc in ranked[:top_n]]
@@ -494,6 +697,9 @@ class MemoryManager:
                 prefix = f"{created_at} {tag}" if created_at else tag
                 lines.append(f"[{prefix}] {content[:500]}")  # 单条截断防过长
         context_text = "\n".join(lines)
+        if len(context_text) > self.max_recall_chars:
+            # 优先保留靠后的较新记录，避免召回文本撑爆检索摘要模型
+            context_text = "... [更早的历史记录已省略]\n" + context_text[-self.max_recall_chars:]
 
         try:
             response = self.client.chat.completions.create(

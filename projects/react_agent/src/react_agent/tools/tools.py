@@ -3,10 +3,13 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
 import re
+import signal
 import subprocess
 import tempfile
 from abc import ABC, abstractmethod
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -21,12 +24,22 @@ if TYPE_CHECKING:
 #继承该类同时可以用.model_dump()函数 自动把输出转为dict类型 也有.model_dump_json() .model_dump.scheam() scheam格式可以直接传给llm
 
 
+class ToolRiskLevel(str, Enum):
+    """工具权限风险分级，供 Runtime 权限策略与 HITL 审批使用。"""
+
+    READ_ONLY = "read_only"
+    WRITE_LOCAL = "write_local"
+    EXEC_SHELL = "exec_shell"
+
+
 #继承abc 用于定义所有tools的接口  
 class Tool(ABC):
 
     name: str
     description: str
     params_model: type[BaseModel]
+    risk_level: ToolRiskLevel = ToolRiskLevel.READ_ONLY
+    concurrent_safe: bool = False
 
     @abstractmethod  #作用 定义的工具类没有执行函数之间报错
     def execute(self, **kwargs) -> str:
@@ -102,6 +115,8 @@ class ReadFile(Tool):
     name = "read_file"
     description = "读取指定路径的文本文件内容，并记录当前文件版本指纹供后续安全写入。"
     params_model = ReadFileParams
+    risk_level = ToolRiskLevel.READ_ONLY
+    concurrent_safe = True
 
     def __init__(self, guard: FileGuard) -> None:
         self.guard = guard
@@ -120,6 +135,8 @@ class WriteFile(Tool):
         "若返回写入冲突提示，必须先重新 read_file 获取最新内容并合并后再写入。"
     )
     params_model = WriteFileParams
+    risk_level = ToolRiskLevel.WRITE_LOCAL
+    concurrent_safe = False
 
     def __init__(self, guard: FileGuard) -> None:
         self.guard = guard
@@ -138,6 +155,8 @@ class EditFile(Tool):
         "若匹配多处请补充前后上下文或传 replace_all=True。"
     )
     params_model = EditFileParams
+    risk_level = ToolRiskLevel.WRITE_LOCAL
+    concurrent_safe = False
 
     def __init__(self, guard: FileGuard) -> None:
         self.guard = guard
@@ -242,6 +261,8 @@ class ManageUserMemory(Tool):
         "章节包括：'用户偏好'、'项目信息'、'常用约定'"
     )
     params_model = ManageUserMemoryParams
+    risk_level = ToolRiskLevel.WRITE_LOCAL
+    concurrent_safe = False
 
     def __init__(self, user_md_path: str = "./memory/USER.md") -> None:
         self.user_md_path = Path(user_md_path)
@@ -346,6 +367,8 @@ class SearchHistory(Tool):
         "- 全新话题、通用知识问答、或信息已经在当前对话上下文中时无需调用"
     )
     params_model = SearchHistoryParams
+    risk_level = ToolRiskLevel.READ_ONLY
+    concurrent_safe = True
 
     def __init__(self, memory: MemoryManager) -> None:
         self.memory = memory
@@ -413,6 +436,8 @@ class BashTool(Tool):
         "注意：默认超时 30 秒，过长输出会被自动截断；请谨慎执行具有破坏性的命令。"
     )
     params_model = BashParams
+    risk_level = ToolRiskLevel.EXEC_SHELL
+    concurrent_safe = False
 
     def __init__(
         self,
@@ -452,22 +477,35 @@ class BashTool(Tool):
                 return f"错误：工作目录不存在或不是目录：{work_dir}"
             work_dir = str(dir_path)
 
+        # 使用独立进程组（start_new_session=True），超时时连同子进程树一起清理，杜绝孤儿进程
+        proc = subprocess.Popen(
+            ["bash", "-c", cmd],
+            cwd=work_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
         try:
-            #subprocess python内置标准库 启动一个应用或子进程 p = subprocess.Popen(["open", "-a", "Calculator"])
-            #os.system 底层封装c/c++的system 无法拿到输出内容 以及 缺少timeout超时参数等缺陷
-            proc = subprocess.run(
-                ["bash", "-c", cmd],
-                cwd=work_dir,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                errors="replace",
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            parts = [f"错误：命令执行超时（>{timeout}s）。"]
-            out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+
+            parts = [f"错误：命令执行超时（>{timeout}s），已终止进程组。"]
+            out = stdout or ""
+            err = stderr or ""
             if out.strip():
                 parts.append(f"stdout (部分):\n{self._truncate(out.rstrip())}")
             if err.strip():
@@ -475,8 +513,8 @@ class BashTool(Tool):
             return "\n".join(parts)
 
         parts = [f"exit_code: {proc.returncode}"]
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
+        stdout = stdout or ""
+        stderr = stderr or ""
         if stdout.strip():
             parts.append(f"stdout:\n{self._truncate(stdout.rstrip())}")
         if stderr.strip():
