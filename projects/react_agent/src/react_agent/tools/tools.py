@@ -9,6 +9,7 @@ import signal
 import subprocess
 import tempfile
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union
@@ -32,6 +33,15 @@ class ToolRiskLevel(str, Enum):
     EXEC_SHELL = "exec_shell"
 
 
+@dataclass(frozen=True)
+class ToolResult:
+    """结构化工具执行结果，替代基于文本前缀的脆弱错误猜测。"""
+
+    ok: bool
+    output: str
+    error_code: Optional[str] = None
+
+
 #继承abc 用于定义所有tools的接口  
 class Tool(ABC):
 
@@ -46,20 +56,43 @@ class Tool(ABC):
         """执行工具逻辑，返回结果字符串"""
         ...
 
-    def safe_execute(self, raw_args: str | dict[str, Any]) -> str:
-        """安全反序列化并校验参数后执行工具，将格式或校验错误返回给模型自我修正。"""
+    def _wrap_str_result(self, output: str) -> ToolResult:
+        """将子类返回的字符串包装为结构化 ToolResult，子类可覆写以提供精确状态。"""
+        return ToolResult(ok=True, output=output)
+
+    def _execute_result(self, **kwargs) -> ToolResult:
+        """结构化执行钩子；默认调用 execute() 并通过 _wrap_str_result 包装。"""
+        res = self.execute(**kwargs)
+        if isinstance(res, ToolResult):
+            return res
+        return self._wrap_str_result(res)
+
+    def safe_execute_result(self, raw_args: str | dict[str, Any]) -> ToolResult:
+        """安全反序列化并校验参数后执行工具，返回结构化 ToolResult。"""
         if isinstance(raw_args, str):
             try:
                 parsed: Any = json.loads(raw_args) if raw_args.strip() else {}
             except json.JSONDecodeError as exc:
-                return f"工具 '{self.name}' 参数 JSON 解析失败：{exc}。请修正后重试。"
+                return ToolResult(
+                    ok=False,
+                    output=f"工具 '{self.name}' 参数 JSON 解析失败：{exc}。请修正后重试。",
+                    error_code="json_error",
+                )
         elif isinstance(raw_args, dict):
             parsed = raw_args
         else:
-            return f"工具 '{self.name}' 参数类型错误：期望 JSON 对象。"
+            return ToolResult(
+                ok=False,
+                output=f"工具 '{self.name}' 参数类型错误：期望 JSON 对象。",
+                error_code="type_error",
+            )
 
         if not isinstance(parsed, dict):
-            return f"工具 '{self.name}' 参数必须为 JSON 对象（dict）。"
+            return ToolResult(
+                ok=False,
+                output=f"工具 '{self.name}' 参数必须为 JSON 对象（dict）。",
+                error_code="type_error",
+            )
 
         try:
             validated = self.params_model.model_validate(parsed)
@@ -68,12 +101,24 @@ class Tool(ABC):
                 f"{'.'.join(str(p) for p in err['loc']) or '<root>'}: {err['msg']}"
                 for err in exc.errors()
             )
-            return f"工具 '{self.name}' 参数校验失败：{details}。请修正参数后重试。"
+            return ToolResult(
+                ok=False,
+                output=f"工具 '{self.name}' 参数校验失败：{details}。请修正参数后重试。",
+                error_code="validation_error",
+            )
 
         try:
-            return self.execute(**validated.model_dump())
+            return self._execute_result(**validated.model_dump())
         except Exception as exc:  # noqa: BLE001 — 工具异常转为可读信息
-            return f"工具 '{self.name}' 执行出错（{type(exc).__name__}）：{exc}"
+            return ToolResult(
+                ok=False,
+                output=f"工具 '{self.name}' 执行出错（{type(exc).__name__}）：{exc}",
+                error_code=type(exc).__name__,
+            )
+
+    def safe_execute(self, raw_args: str | dict[str, Any]) -> str:
+        """安全反序列化并校验参数后执行工具，返回结果字符串（向后兼容接口）。"""
+        return self.safe_execute_result(raw_args).output
 
     def get_openai_schema(self) -> dict[str, Any]:  #可子类继承得到schema格式 传给llm用
         """生成llm格式的function schema"""
@@ -124,6 +169,10 @@ class ReadFile(Tool):
     def execute(self, file_path: str) -> str:
         return self.guard.read(file_path)
 
+    def _execute_result(self, file_path: str) -> ToolResult:
+        ok, output, error_code = self.guard.read_result(file_path)
+        return ToolResult(ok=ok, output=output, error_code=error_code)
+
 
 class WriteFile(Tool):
     """写入内容到文件"""
@@ -143,6 +192,10 @@ class WriteFile(Tool):
         
     def execute(self, file_path: str, content: str) -> str:
         return self.guard.write(file_path, content)
+
+    def _execute_result(self, file_path: str, content: str) -> ToolResult:
+        ok, output, error_code = self.guard.write_result(file_path, content)
+        return ToolResult(ok=ok, output=output, error_code=error_code)
 
 
 class EditFile(Tool):
@@ -169,6 +222,18 @@ class EditFile(Tool):
         replace_all: bool = False,
     ) -> str:
         return self.guard.edit(file_path, old_str, new_str, replace_all=replace_all)
+
+    def _execute_result(
+        self,
+        file_path: str,
+        old_str: str,
+        new_str: str,
+        replace_all: bool = False,
+    ) -> ToolResult:
+        ok, output, error_code = self.guard.edit_result(
+            file_path, old_str, new_str, replace_all=replace_all
+        )
+        return ToolResult(ok=ok, output=output, error_code=error_code)
 
 # ── 长期记忆工具 ────────────────────────────────────────────────
 
@@ -341,6 +406,10 @@ class ManageUserMemory(Tool):
 
         return f"USER.md 已更新（action={action}, section='{section}'）"
 
+    def _wrap_str_result(self, output: str) -> ToolResult:
+        ok = output.startswith("USER.md 已更新") or "已包含相同内容" in output
+        return ToolResult(ok=ok, output=output, error_code=None if ok else "memory_update_error")
+
 
 # ── 历史对话检索工具 ────────────────────────────────────────────
 
@@ -384,6 +453,11 @@ class SearchHistory(Tool):
         if not recalled:
             return "未在历史对话中检索到与该查询实质相关的记录。"
         return recalled
+
+    def _wrap_str_result(self, output: str) -> ToolResult:
+        if output.startswith("查询内容不能为空"):
+            return ToolResult(ok=False, output=output, error_code="invalid_args")
+        return ToolResult(ok=True, output=output)
 
 
 # ── Bash 命令执行工具 ───────────────────────────────────────────
@@ -522,6 +596,21 @@ class BashTool(Tool):
         if not stdout.strip() and not stderr.strip():
             parts.append("(无输出)")
         return "\n".join(parts)
+
+    def _wrap_str_result(self, output: str) -> ToolResult:
+        stripped = output.strip()
+        if stripped.startswith("安全拦截："):
+            return ToolResult(ok=False, output=output, error_code="blocked")
+        if stripped.startswith("错误：命令执行超时"):
+            return ToolResult(ok=False, output=output, error_code="timeout")
+        if stripped.startswith("错误："):
+            return ToolResult(ok=False, output=output, error_code="bash_error")
+        if stripped.startswith("exit_code:"):
+            first_line = stripped.splitlines()[0]
+            code_str = first_line.split(":", 1)[1].strip()
+            if code_str != "0":
+                return ToolResult(ok=False, output=output, error_code=f"exit_{code_str}")
+        return ToolResult(ok=True, output=output)
 
 
 
