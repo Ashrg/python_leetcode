@@ -5,8 +5,9 @@ import hashlib
 import os
 import stat
 import tempfile
+import threading
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 
 
 def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
@@ -43,26 +44,83 @@ def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None
         raise
 
 
+_SAFE_ENV_TEMPLATE_SUFFIXES: tuple[str, ...] = (
+    ".example",
+    ".sample",
+    ".template",
+    ".dist",
+    ".schema",
+)
+_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+)
+_SENSITIVE_EXACT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    }
+)
+
+
+def is_sensitive_secret_file(path: Union[str, Path]) -> bool:
+    """判断路径是否为包含明文凭证或私钥的敏感文件（放行 .env.example 等模板）。"""
+    name = Path(path).name.lower()
+    if not name:
+        return False
+    if name == ".env" or name.startswith(".env."):
+        if name.endswith(_SAFE_ENV_TEMPLATE_SUFFIXES):
+            return False
+        return True
+    if name in _SENSITIVE_EXACT_FILENAMES:
+        return True
+    if name.endswith(_SENSITIVE_KEY_SUFFIXES):
+        return True
+    return False
+
+
 class FileGuard:
     """
         Read-before-Write + SHA-256 校验 防止write工具覆写
     """
     
-    def __init__(self, workspace_root: Optional[Union[str, Path]] = None) -> None:
-        # 可选工作区沙箱根目录；设置后拦截一切越界读写
+    def __init__(
+        self,
+        workspace_root: Optional[Union[str, Path]] = None,
+        extra_readonly_roots: Optional[Sequence[Union[str, Path]]] = None,
+        *,
+        block_sensitive_files: bool = True,
+    ) -> None:
+        # 可选工作区沙箱根目录；设置后拦截一切越界写，读操作额外放行 extra_readonly_roots（如 spillover 目录）
         self.workspace_root: Optional[Path] = (
             Path(workspace_root).resolve() if workspace_root is not None else None
         )
+        self.extra_readonly_roots: tuple[Path, ...] = tuple(
+            Path(p).resolve() for p in (extra_readonly_roots or ())
+        )
+        self.block_sensitive_files: bool = block_sensitive_files
         # seen_hashes 存储已读文件的哈希表，每次读/写文件时维护，写文件前进行哈希检验
         self.seen_hashes: dict[Path, str] = {}
+        self._hashes_lock = threading.Lock()
         # 锁文件目录
         self._lock_dir = Path(tempfile.gettempdir()) / "agent_locks"
         self._lock_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve_safe_path(
-        self, file_path: str
+        self,
+        file_path: str,
+        *,
+        allow_extra_readonly: bool = False,
     ) -> tuple[Optional[Path], Optional[str]]:
-        """解析规范路径，并在启用 workspace_root 时拦截路径穿越。"""
+        """解析规范路径，并在启用 workspace_root 时拦截路径穿越（读操作可额外放行只读白名单目录）。"""
         if not file_path or not file_path.strip():
             return None, "错误：文件路径不能为空"
         raw = Path(file_path)
@@ -74,6 +132,11 @@ class FileGuard:
         if self.workspace_root is not None and not path.is_relative_to(
             self.workspace_root
         ):
+            if allow_extra_readonly and any(
+                path.is_relative_to(extra_root)
+                for extra_root in self.extra_readonly_roots
+            ):
+                return path, None
             return None, (
                 f"访问被拒绝：路径 '{file_path}' 超出工作区沙箱范围 "
                 f"({self.workspace_root})"
@@ -89,17 +152,41 @@ class FileGuard:
         key = self._sha256(str(target).encode("utf-8"))[:16]
         return self._lock_dir / f"{key}.lock"
     
-    def read_result(self, file_path: str) -> tuple[bool, str, Optional[str]]:
-        """读取文件并返回 (ok, output, error_code)，供结构化 ToolResult 使用。"""
-        path, err = self._resolve_safe_path(file_path)
+    def read_result(
+        self,
+        file_path: str,
+        *,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> tuple[bool, str, Optional[str]]:
+        """读取文件并返回 (ok, output, error_code)，支持可选 1-based 行号区间分页。"""
+        path, err = self._resolve_safe_path(file_path, allow_extra_readonly=True)
         if err is not None or path is None:
             return False, err or "错误：无效文件路径", "invalid_path"
+        if self.block_sensitive_files and is_sensitive_secret_file(path):
+            return (
+                False,
+                f"访问被拒绝：禁止直接读取敏感凭证或私钥文件 '{file_path}'（防止密钥明文进入上下文与历史库）。",
+                "sensitive_file",
+            )
+
+        if start_line is not None and start_line < 1:
+            return False, "错误：start_line 必须 >= 1。", "invalid_args"
+        if end_line is not None and end_line < 1:
+            return False, "错误：end_line 必须 >= 1。", "invalid_args"
+        if start_line is not None and end_line is not None and end_line < start_line:
+            return (
+                False,
+                f"错误：end_line ({end_line}) 不能小于 start_line ({start_line})。",
+                "invalid_args",
+            )
+
         try:  # 为了算哈希值需要 raw byte 所以直接读这个，后续再转回 utf-8
             raw = path.read_bytes()
         except FileNotFoundError:
             return False, f"错误：文件不存在 — {file_path}", "not_found"
         except PermissionError:
-            return False, f"错误：没有权限读取 — {file_path}", "permission_denied"
+            return False, f"错误：没有权限读取 — {file_path}", "os_permission_denied"
         except IsADirectoryError:
             return False, f"错误：目标是目录而非文件 — {file_path}", "is_directory"
 
@@ -108,18 +195,64 @@ class FileGuard:
         except UnicodeDecodeError:
             return False, f"错误：文件不是 UTF-8 文本，无法直接读取 — {file_path}", "decode_error"
 
-        # 存一份读文件时候的哈希值
-        self.seen_hashes[path] = self._sha256(raw)
-        return True, (text if text else "(文件为空)"), None
+        file_sha = self._sha256(raw)
 
-    def read(self, file_path: str) -> str:
-        return self.read_result(file_path)[1]
+        if not text:
+            with self._hashes_lock:
+                self.seen_hashes[path] = file_sha
+            return True, "(文件为空)", None
+
+        # 未指定行区间时保持原文返回，确保向后兼容整文件读后写场景
+        if start_line is None and end_line is None:
+            with self._hashes_lock:
+                self.seen_hashes[path] = file_sha
+            return True, text, None
+
+        lines = text.splitlines()
+        total_lines = len(lines)
+        s = start_line if start_line is not None else 1
+        e = min(end_line if end_line is not None else total_lines, total_lines)
+        if s > total_lines:
+            # 越界失败读取不得标记为已读，防止绕过 Read-before-Write
+            return (
+                False,
+                f"错误：start_line ({s}) 超出文件总行数 ({total_lines}) — {file_path}",
+                "invalid_range",
+            )
+
+        with self._hashes_lock:
+            self.seen_hashes[path] = file_sha
+
+        width = len(str(e))
+        numbered = [
+            f"{idx:>{width}d} | {lines[idx - 1]}"
+            for idx in range(s, e + 1)
+        ]
+        header = f"[文件: {file_path} | 显示第 {s}-{e} 行 / 共 {total_lines} 行]"
+        return True, header + "\n" + "\n".join(numbered), None
+
+    def read(
+        self,
+        file_path: str,
+        *,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> str:
+        return self.read_result(
+            file_path, start_line=start_line, end_line=end_line
+        )[1]
 
     def write_result(self, file_path: str, content: str) -> tuple[bool, str, Optional[str]]:
         """写入文件并返回 (ok, output, error_code)，供结构化 ToolResult 使用。"""
         path, err = self._resolve_safe_path(file_path)
         if err is not None or path is None:
             return False, err or "错误：无效文件路径", "invalid_path"
+        if self.block_sensitive_files and is_sensitive_secret_file(path):
+            return (
+                False,
+                f"访问被拒绝：禁止写入或覆盖敏感凭证/私钥文件 '{file_path}'。",
+                "sensitive_file",
+            )
         # 得到锁文件的路径
         lock_path = self._lock_path(path)
 
@@ -128,7 +261,8 @@ class FileGuard:
                 fcntl.flock(lock_file, fcntl.LOCK_EX)
                 try:
                     if path.exists():
-                        expected = self.seen_hashes.get(path)
+                        with self._hashes_lock:
+                            expected = self.seen_hashes.get(path)
                         if expected is None:
                             return (
                                 False,
@@ -154,12 +288,13 @@ class FileGuard:
 
                     atomic_write_text(path, content, encoding="utf-8")
                     new_sha = self._sha256(path.read_bytes())
-                    self.seen_hashes[path] = new_sha
+                    with self._hashes_lock:
+                        self.seen_hashes[path] = new_sha
                     return True, f"写入文件完成：{file_path} (sha={new_sha[:10]})", None
                 finally:
                     fcntl.flock(lock_file, fcntl.LOCK_UN)
         except PermissionError:
-            return False, f"错误：没有权限写入 — {file_path}", "permission_denied"
+            return False, f"错误：没有权限写入 — {file_path}", "os_permission_denied"
         except OSError as e:
             return False, f"错误：写入文件失败 — {e}", "os_error"
 
@@ -178,6 +313,12 @@ class FileGuard:
         #常规检验
         if err is not None or path is None:
             return False, err or "错误：无效文件路径", "invalid_path"
+        if self.block_sensitive_files and is_sensitive_secret_file(path):
+            return (
+                False,
+                f"访问被拒绝：禁止编辑敏感凭证/私钥文件 '{file_path}'。",
+                "sensitive_file",
+            )
 
         if not old_str:
             return False, "错误：old_str 不能为空，如需新建或重写文件请使用 write_file。", "invalid_args"
@@ -194,7 +335,8 @@ class FileGuard:
                     if path.is_dir():
                         return False, f"错误：目标是目录而非文件 — {file_path}", "is_directory"
 
-                    expected = self.seen_hashes.get(path)
+                    with self._hashes_lock:
+                        expected = self.seen_hashes.get(path)
                     if expected is None:
                         return (
                             False,
@@ -271,7 +413,8 @@ class FileGuard:
 
                     atomic_write_text(path, updated, encoding="utf-8")
                     new_sha = self._sha256(path.read_bytes())
-                    self.seen_hashes[path] = new_sha
+                    with self._hashes_lock:
+                        self.seen_hashes[path] = new_sha
                     #替换情况
                     if concurrent_changed:
                         return (
@@ -287,7 +430,7 @@ class FileGuard:
                 finally:
                     fcntl.flock(lock_file, fcntl.LOCK_UN)
         except PermissionError:
-            return False, f"错误：没有权限写入 — {file_path}", "permission_denied"
+            return False, f"错误：没有权限写入 — {file_path}", "os_permission_denied"
         except IsADirectoryError:
             return False, f"错误：目标是目录而非文件 — {file_path}", "is_directory"
         except OSError as e:

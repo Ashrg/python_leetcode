@@ -22,12 +22,14 @@ python_leetcode/
 │   ├── system_design/
 │   └── interview_prep/
 ├── projects/
+│   ├── mini_hl_3d/
 │   └── react_agent/
 └── archive/
 ```
 
 ## 更新记录（GMT+0）
 
+- **2026-12-31**：新增 LeetCode 22、39、47、51、131 题解及专题总结；更新项目 react_agent；新增项目 mini_hl_3d
 - **2026-12-30**：新增 LeetCode 72、309、312、322、416 题解及专题总结
 - **2026-12-29**：新增 LeetCode 105、114、124、236、437 题解及专题总结
 - **2026-12-28**：新增 LeetCode 210、743、785、787、1368 题解及专题总结

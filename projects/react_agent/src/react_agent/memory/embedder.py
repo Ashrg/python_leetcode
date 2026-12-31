@@ -16,10 +16,15 @@
 """
 
 from abc import ABC, abstractmethod
+import hashlib
+import logging
+import threading
 from typing import Optional
 
 import jieba
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # BGE 检索查询指令前缀(训练约定:查询加、文档不加)
 BGE_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
@@ -167,71 +172,72 @@ class BgeEmbedder(EmbeddingProvider):
 # --------------------------------------------------------------------------- #
 
 class TfidfEmbedder(EmbeddingProvider):
-    """纯 Python TF-IDF 向量嵌入器。
+    """纯 Python 固定维度 Feature Hashing TF-IDF 向量嵌入器（零依赖降级）。
 
-    用 jieba 切词 + TF-IDF 加权把文本变成向量(归一化),余弦检索。
-    与 BGE 共享同一套检索管线,只是"软匹配"而非真语义。
+    采用确定性 blake2b 哈希分桶 + 符号投影（固定 dim=512），彻底解决跨进程重启后
+    词表维度漂移导致历史 SQLite 向量无法检索的问题；同时通过 fit(docs) 平滑校准 IDF 权重。
     """
 
     name = "TfidfEmbedder"
 
-    def __init__(self) -> None:
-        self._vocab: dict[str, int] = {}      # 词 -> 维度下标
-        self._idf: Optional[np.ndarray] = None  # 形状 (dim,)
+    def __init__(self, dim: int = 512) -> None:
+        self._dim = max(64, int(dim))
+        self._idf_map: dict[str, float] = {}
+        self._default_idf: float = 1.0
         self._fitted = False
 
-    # ---- 建词表 ----
+    # ---- 统计 IDF（不影响固定维度与哈希桶映射）----
 
     def fit(self, docs: list[str]) -> None:
-        """统计语料:建词表 + IDF。调用后 dim 才有效。"""
+        """统计语料 IDF 权重；未见词回退到 _default_idf，维度始终恒定为 self._dim。"""
         doc_freq: dict[str, int] = {}
+        n_docs = 0
         for doc in docs:
-            if not doc:
+            if not doc or not doc.strip():
                 continue
-            seen = set(self._segment(doc))
-            for w in seen:
+            n_docs += 1
+            for w in set(self._segment(doc)):
                 doc_freq[w] = doc_freq.get(w, 0) + 1
 
-        n_docs = max(1, len([d for d in docs if d.strip()]))
-        # 词表:按文档频率降序,便于稳定维度序
-        self._vocab = {w: i for i, (w, _) in enumerate(
-            sorted(doc_freq.items(), key=lambda kv: -kv[1])
-        )}
-        if not self._vocab:
-            self._vocab = {"": 0}
-        dim = len(self._vocab)
-        self._idf = np.zeros(dim, dtype=np.float32)
-        for w, df in doc_freq.items():
-            self._idf[self._vocab[w]] = float(np.log((1 + n_docs) / (1 + df)) + 1.0)
+        effective_n = max(1, n_docs)
+        self._idf_map = {
+            w: float(np.log((1 + effective_n) / (1 + df)) + 1.0)
+            for w, df in doc_freq.items()
+        }
+        self._default_idf = float(np.log((1 + effective_n) / 1.0) + 1.0)
         self._fitted = True
 
     @staticmethod
     def _segment(text: str) -> list[str]:
         words = [w.strip() for w in jieba.cut(text) if w.strip()]
         # 过滤单字符纯符号(如 '_'、空格),保留有信息量的词
-        return [w for w in words if len(w) > 1 or (len(w) == 1 and '一' <= w <= '鿿')]
+        return [w for w in words if len(w) > 1 or (len(w) == 1 and "\u4e00" <= w <= "\u9fff")]
+
+    def _hash_bucket_and_sign(self, token: str) -> tuple[int, float]:
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+        val = int.from_bytes(digest, "little")
+        bucket = val % self._dim
+        sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
+        return bucket, sign
 
     def _to_vector(self, text: str) -> np.ndarray:
-        if not self._fitted or self._vocab is None or self._idf is None:
-            raise RuntimeError("TfidfEmbedder 尚未 fit,请先喂入语料")
-        vec = np.zeros(len(self._vocab), dtype=np.float32)
+        vec = np.zeros(self._dim, dtype=np.float32)
         words = self._segment(text)
         if not words:
             return vec
-        # TF-IDF:tf * idf,再 L2 归一化
-        n = len(words)
+        n = float(len(words))
         for w in words:
-            idx = self._vocab.get(w)
-            if idx is not None:
-                vec[idx] += self._idf[idx] / n
-        norm = np.linalg.norm(vec)
-        if norm > 0:
+            bucket, sign = self._hash_bucket_and_sign(w)
+            idf = self._idf_map.get(w, self._default_idf)
+            vec[bucket] += sign * (idf / n)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
             vec /= norm
         return vec
 
     def embed(self, texts: list[str]) -> np.ndarray:
         if not texts:
-            return np.zeros((0, self.dim), dtype=np.float32)
+            return np.zeros((0, self._dim), dtype=np.float32)
         return np.vstack([self._to_vector(t) for t in texts]).astype(np.float32)
 
     def embed_query(self, text: str) -> np.ndarray:
@@ -243,7 +249,67 @@ class TfidfEmbedder(EmbeddingProvider):
 
     @property
     def dim(self) -> int:
-        return len(self._vocab) if self._vocab else 0
+        return self._dim
+
+
+class LazyAutoEmbedder(EmbeddingProvider):
+    """真正懒加载的自动嵌入器代理：启动时不加载 PyTorch/BGE，首次实际使用时再探测并降级。"""
+
+    def __init__(self, bge: BgeEmbedder, fallback_dim: int = 512) -> None:
+        self._bge = bge
+        self._fallback_dim = fallback_dim
+        self._resolved: Optional[EmbeddingProvider] = None
+        self._pending_docs: list[str] = []
+        self._lock = threading.Lock()
+
+    def _ensure_resolved(self) -> EmbeddingProvider:
+        if self._resolved is not None:
+            return self._resolved
+        with self._lock:
+            if self._resolved is not None:
+                return self._resolved
+            if self._bge.available():
+                logger.info(
+                    "使用 BGE 语义嵌入: %s (dim=%d)",
+                    self._bge.model_id,
+                    self._bge.dim,
+                )
+                self._resolved = self._bge
+            else:
+                logger.warning(
+                    "%s",
+                    self._bge._load_error or "BGE 不可用，已降级到 TF-IDF 嵌入。",
+                )
+                fallback = TfidfEmbedder(dim=self._fallback_dim)
+                if self._pending_docs:
+                    fallback.fit(self._pending_docs)
+                self._resolved = fallback
+            self._pending_docs.clear()
+            return self._resolved
+
+    @property
+    def name(self) -> str:  # type: ignore[override]
+        return self._ensure_resolved().name
+
+    def fit(self, docs: list[str]) -> None:
+        with self._lock:
+            if self._resolved is not None:
+                self._resolved.fit(docs)
+            else:
+                self._pending_docs = list(docs)
+
+    def available(self) -> bool:
+        return self._ensure_resolved().available()
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        return self._ensure_resolved().embed(texts)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self._ensure_resolved().embed_query(text)
+
+    @property
+    def dim(self) -> int:
+        return self._ensure_resolved().dim
 
 
 # --------------------------------------------------------------------------- #
@@ -251,7 +317,7 @@ class TfidfEmbedder(EmbeddingProvider):
 # --------------------------------------------------------------------------- #
 
 def get_embedder(cfg: Optional[dict] = None) -> EmbeddingProvider:
-    """按配置选择嵌入器。
+    """按配置选择嵌入器（禁止直接 print 污染 --json stdout，BGE 改为首次使用时懒加载）。
 
     cfg 可用键:
         backend        : "bge" | "tfidf" | "auto"(默认 "auto")
@@ -259,26 +325,22 @@ def get_embedder(cfg: Optional[dict] = None) -> EmbeddingProvider:
         dim            : 期望维度
         max_tokens     : 单条文本最大 token
     规则:
-        - "tfidf": 直接用 TF-IDF
-        - "bge" / "auto": 优先 BGE,加载失败则降级 TF-IDF(打印提示)
+        - "tfidf": 直接用固定维度 Feature Hashing TF-IDF
+        - "bge" / "auto": 返回 LazyAutoEmbedder，首次检索/嵌入时才探测 BGE 并按需降级
     """
     cfg = cfg or {}
     backend = (cfg.get("backend") or "auto").lower()
+    dim = int(cfg.get("dim", 512))
 
     if backend == "tfidf":
-        return TfidfEmbedder()
+        return TfidfEmbedder(dim=dim)
 
     if backend not in ("bge", "auto"):
-        print(f"[嵌入器] 未知 backend='{backend}',回落 auto。")
+        logger.warning("未知嵌入 backend='%s'，已回落 auto。", backend)
 
     bge = BgeEmbedder(
         model_id=cfg.get("model_id", "AI-ModelScope/bge-small-zh-v1.5"),
-        dim=int(cfg.get("dim", 512)),
+        dim=dim,
         max_tokens=int(cfg.get("max_tokens", 512)),
     )
-    if bge.available():
-        print(f"[嵌入器] 使用 BGE 语义嵌入: {bge.model_id} (dim={bge.dim})")
-        return bge
-
-    print(f"[嵌入器] {bge._load_error or 'BGE 不可用'}")
-    return TfidfEmbedder()
+    return LazyAutoEmbedder(bge=bge, fallback_dim=dim)

@@ -12,13 +12,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from pydantic import BaseModel, Field, ValidationError
 
 from react_agent.tools.file_guard import FileGuard, atomic_write_text
 
 if TYPE_CHECKING:
+    from react_agent.memory.long_term import LongTermMemory
     from react_agent.memory.memory_manager import MemoryManager
 
 #BaseModel  pydantic自带的类 用于规范参数的输入格式 运行时自动进行类型检验传入类型
@@ -60,12 +61,16 @@ class Tool(ABC):
         """将子类返回的字符串包装为结构化 ToolResult，子类可覆写以提供精确状态。"""
         return ToolResult(ok=True, output=output)
 
-    def _execute_result(self, **kwargs) -> ToolResult:
-        """结构化执行钩子；默认调用 execute() 并通过 _wrap_str_result 包装。"""
+    def execute_result(self, **kwargs) -> ToolResult:
+        """规范化结构化执行钩子；子类可覆写此方法直接返回 ToolResult(ok, output, error_code)。"""
         res = self.execute(**kwargs)
         if isinstance(res, ToolResult):
             return res
         return self._wrap_str_result(res)
+
+    def _execute_result(self, **kwargs) -> ToolResult:
+        """向后兼容钩子，默认转发至 execute_result()，避免子类覆写 execute_result 时被忽略。"""
+        return self.execute_result(**kwargs)
 
     def safe_execute_result(self, raw_args: str | dict[str, Any]) -> ToolResult:
         """安全反序列化并校验参数后执行工具，返回结构化 ToolResult。"""
@@ -135,6 +140,16 @@ class Tool(ABC):
 class ReadFileParams(BaseModel):
     """读文件工具的参数"""
     file_path: str = Field(..., description="要读取的文件路径（绝对路径或相对路径）")
+    start_line: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="可选起始行号（从 1 开始，含）；适合分段读取大文件或落盘日志",
+    )
+    end_line: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="可选结束行号（从 1 开始，含）；需大于等于 start_line",
+    )
 
 
 class WriteFileParams(BaseModel):
@@ -155,10 +170,13 @@ class EditFileParams(BaseModel):
 
 
 class ReadFile(Tool):
-    """读取文件内容"""
+    """读取文件内容（支持按行分页）"""
 
     name = "read_file"
-    description = "读取指定路径的文本文件内容，并记录当前文件版本指纹供后续安全写入。"
+    description = (
+        "读取指定路径的文本文件内容，并记录当前文件版本指纹供后续安全写入。\n"
+        "读取大文件或落盘日志时，可传 start_line / end_line 按行号分段查看。"
+    )
     params_model = ReadFileParams
     risk_level = ToolRiskLevel.READ_ONLY
     concurrent_safe = True
@@ -166,11 +184,23 @@ class ReadFile(Tool):
     def __init__(self, guard: FileGuard) -> None:
         self.guard = guard
     
-    def execute(self, file_path: str) -> str:
-        return self.guard.read(file_path)
+    def execute(
+        self,
+        file_path: str,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> str:
+        return self.guard.read(file_path, start_line=start_line, end_line=end_line)
 
-    def _execute_result(self, file_path: str) -> ToolResult:
-        ok, output, error_code = self.guard.read_result(file_path)
+    def execute_result(
+        self,
+        file_path: str,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
+    ) -> ToolResult:
+        ok, output, error_code = self.guard.read_result(
+            file_path, start_line=start_line, end_line=end_line
+        )
         return ToolResult(ok=ok, output=output, error_code=error_code)
 
 
@@ -193,7 +223,7 @@ class WriteFile(Tool):
     def execute(self, file_path: str, content: str) -> str:
         return self.guard.write(file_path, content)
 
-    def _execute_result(self, file_path: str, content: str) -> ToolResult:
+    def execute_result(self, file_path: str, content: str) -> ToolResult:
         ok, output, error_code = self.guard.write_result(file_path, content)
         return ToolResult(ok=ok, output=output, error_code=error_code)
 
@@ -223,7 +253,7 @@ class EditFile(Tool):
     ) -> str:
         return self.guard.edit(file_path, old_str, new_str, replace_all=replace_all)
 
-    def _execute_result(
+    def execute_result(
         self,
         file_path: str,
         old_str: str,
@@ -411,6 +441,82 @@ class ManageUserMemory(Tool):
         return ToolResult(ok=ok, output=output, error_code=None if ok else "memory_update_error")
 
 
+# ── 长期记忆主题工具（topics/*.md 按需冷加载）──────────────────
+
+
+class ReadMemoryTopicParams(BaseModel):
+    """按需读取长期记忆主题文件的参数"""
+
+    topic: str = Field(..., description="主题名称（不含 .md 后缀），例如 'architecture'、'deploy'")
+
+
+class ReadMemoryTopic(Tool):
+    """按需读取 memory/topics/*.md 中的详细长期记忆主题"""
+
+    name = "read_memory_topic"
+    description = (
+        "按需读取长期记忆主题文件（memory/topics/<topic>.md）。"
+        "当系统提示中的长期记忆索引列出了相关主题名，且你需要了解该主题细节时调用。"
+    )
+    params_model = ReadMemoryTopicParams
+    risk_level = ToolRiskLevel.READ_ONLY
+    concurrent_safe = True
+
+    def __init__(self, long_term: LongTermMemory) -> None:
+        self.long_term = long_term
+
+    def execute_result(self, topic: str) -> ToolResult:
+        try:
+            text = self.long_term.read_topic(topic)
+        except ValueError as exc:
+            return ToolResult(ok=False, output=f"错误：{exc}", error_code="invalid_topic")
+        if text.startswith("未找到主题"):
+            return ToolResult(ok=False, output=f"错误：{text}", error_code="not_found")
+        return ToolResult(ok=True, output=text)
+
+    def execute(self, topic: str) -> str:
+        return self.execute_result(topic).output
+
+
+class WriteMemoryTopicParams(BaseModel):
+    """写入或追加长期记忆主题文件的参数"""
+
+    topic: str = Field(..., description="主题名称（不含 .md 后缀），仅支持中英文、数字、下划线或短横线")
+    content: str = Field(..., description="要写入该主题的 Markdown 内容")
+    mode: str = Field(
+        default="append",
+        description="写入模式：'append'（默认，追加到末尾）或 'replace'（整体替换）",
+    )
+
+
+class WriteMemoryTopic(Tool):
+    """写入长期记忆主题文件 memory/topics/<topic>.md"""
+
+    name = "write_memory_topic"
+    description = (
+        "将详细的项目架构、部署规范、排查经验等冷记忆写入 memory/topics/<topic>.md，"
+        "避免把大段细节常驻在 MEMORY.md / system prompt 中。"
+    )
+    params_model = WriteMemoryTopicParams
+    risk_level = ToolRiskLevel.WRITE_LOCAL
+    concurrent_safe = False
+
+    def __init__(self, long_term: LongTermMemory) -> None:
+        self.long_term = long_term
+
+    def execute_result(self, topic: str, content: str, mode: str = "append") -> ToolResult:
+        try:
+            msg = self.long_term.write_topic(topic, content, mode=mode)
+        except ValueError as exc:
+            return ToolResult(ok=False, output=f"错误：{exc}", error_code="invalid_topic")
+        if msg.startswith(("写入内容不能为空", "未知写入模式")):
+            return ToolResult(ok=False, output=f"错误：{msg}", error_code="invalid_args")
+        return ToolResult(ok=True, output=msg)
+
+    def execute(self, topic: str, content: str, mode: str = "append") -> str:
+        return self.execute_result(topic, content, mode=mode).output
+
+
 # ── 历史对话检索工具 ────────────────────────────────────────────
 
 
@@ -421,6 +527,13 @@ class SearchHistoryParams(BaseModel):
         ...,
         description="用于检索历史对话的关键词或自然语言问题，例如'之前配置了什么端口'、'上次修改的接口方案'",
     )
+    include_current_session: bool = Field(
+        default=False,
+        description=(
+            "是否包含当前会话记录；默认 False 仅检索历史跨会话（避免召回刚说过的话）。"
+            "仅当需要回查当前会话中早已被微压缩归档的工具输出或旧对话时设为 True。"
+        ),
+    )
 
 
 class SearchHistory(Tool):
@@ -428,10 +541,10 @@ class SearchHistory(Tool):
 
     name = "search_history"
     description = (
-        "从历史对话数据库（跨会话）中检索与查询相关的过往记录并返回整理后的摘要。\n"
+        "从历史对话数据库（默认跨会话排除当前会话）中检索与查询相关的过往记录并返回整理后的摘要。\n"
         "何时调用：\n"
         "- 用户提到之前做过的事、上次的讨论、历史配置或旧决策，且当前上下文中找不到\n"
-        "- 需要核对过往的尝试、报错教训或延续未完成的任务\n"
+        "- 需要回查当前会话中已被微压缩归档的旧工具输出（此时请传 include_current_session=True）\n"
         "何时不要调用：\n"
         "- 全新话题、通用知识问答、或信息已经在当前对话上下文中时无需调用"
     )
@@ -439,17 +552,30 @@ class SearchHistory(Tool):
     risk_level = ToolRiskLevel.READ_ONLY
     concurrent_safe = True
 
-    def __init__(self, memory: MemoryManager) -> None:
+    def __init__(
+        self,
+        memory: MemoryManager,
+        current_session_id_getter: Optional[Callable[[], str]] = None,
+    ) -> None:
         self.memory = memory
+        self._current_session_id_getter = current_session_id_getter
 
-    def execute(self, query: str) -> str:
+    def execute(self, query: str, include_current_session: bool = False) -> str:
         cleaned = query.strip()
         if not cleaned:
             return "查询内容不能为空。"
         if self.memory.history_store.message_count() == 0:
             return "历史对话记录为空，暂无可检索的内容。"
 
-        recalled = self.memory.retrieve_from_history(cleaned)
+        exclude_sid: Optional[str] = None
+        if not include_current_session and self._current_session_id_getter is not None:
+            sid = self._current_session_id_getter()
+            if sid:
+                exclude_sid = sid
+
+        recalled = self.memory.retrieve_from_history(
+            cleaned, exclude_session_id=exclude_sid
+        )
         if not recalled:
             return "未在历史对话中检索到与该查询实质相关的记录。"
         return recalled
@@ -517,17 +643,31 @@ class BashTool(Tool):
         self,
         default_cwd: Optional[str] = None,
         max_output_chars: int = 10000,
+        scrub_env: bool = True,
+        workspace_root: Optional[Union[str, Path]] = None,
     ) -> None:
         self.default_cwd = default_cwd
         self.max_output_chars = max(200, max_output_chars)
+        self.scrub_env = scrub_env
+        self.workspace_root: Optional[Path] = (
+            Path(workspace_root).resolve() if workspace_root is not None else None
+        )
 
     def _truncate(self, text: str) -> str:
         if len(text) <= self.max_output_chars:
             return text
         omitted = len(text) - self.max_output_chars
+        head_len = int(self.max_output_chars * 0.6)
+        tail_len = self.max_output_chars - head_len
+        if tail_len <= 0:
+            return (
+                f"{text[:self.max_output_chars]}\n"
+                f"... [输出过长，已截断，省略 {omitted} 字符]"
+            )
         return (
-            f"{text[:self.max_output_chars]}\n"
-            f"... [输出过长，已截断，省略 {omitted} 字符]"
+            f"{text[:head_len]}\n"
+            f"... [输出过长，已截断，省略 {omitted} 字符] ...\n"
+            f"{text[-tail_len:]}"
         )
 
     def execute(
@@ -546,36 +686,82 @@ class BashTool(Tool):
 
         work_dir = cwd if cwd is not None else self.default_cwd
         if work_dir is not None:
-            dir_path = Path(work_dir)
+            raw_dir = Path(work_dir)
+            if self.workspace_root is not None and not raw_dir.is_absolute():
+                dir_path = (self.workspace_root / raw_dir).resolve()
+            else:
+                dir_path = raw_dir.resolve()
+            if self.workspace_root is not None and not dir_path.is_relative_to(self.workspace_root):
+                return f"安全拦截：工作目录 '{work_dir}' 超出工作区沙箱范围 ({self.workspace_root})。"
             if not dir_path.exists() or not dir_path.is_dir():
                 return f"错误：工作目录不存在或不是目录：{work_dir}"
             work_dir = str(dir_path)
+
+        # 环境变量脱敏：默认剥离 *_KEY / *_TOKEN / *_SECRET / OPENAI_* 等敏感凭证
+        proc_env = None
+        if self.scrub_env:
+            from react_agent.tools.mcp_client import build_sanitized_env
+
+            proc_env = build_sanitized_env()
 
         # 使用独立进程组（start_new_session=True），超时时连同子进程树一起清理，杜绝孤儿进程
         proc = subprocess.Popen(
             ["bash", "-c", cmd],
             cwd=work_dir,
+            env=proc_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
             start_new_session=True,
         )
+        def _terminate_pgroup() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=1.5)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
+
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            # start_new_session=True 下子进程自身就是进程组组长（PGID == proc.pid），
+            # 直接用 proc.pid 可避免组长先退出时 getpgid() 抛 ProcessLookupError 而漏杀孙进程。
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except ProcessLookupError:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 stdout, stderr = proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except ProcessLookupError:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
                     pass
-                stdout, stderr = proc.communicate()
+                try:
+                    stdout, stderr = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    # 防止脱离进程组的孙进程继承管道导致永久阻塞
+                    stdout, stderr = "", ""
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    proc.poll()
 
             parts = [f"错误：命令执行超时（>{timeout}s），已终止进程组。"]
             out = stdout or ""
@@ -585,6 +771,15 @@ class BashTool(Tool):
             if err.strip():
                 parts.append(f"stderr (部分):\n{self._truncate(err.rstrip())}")
             return "\n".join(parts)
+        except BaseException:
+            _terminate_pgroup()
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            raise
 
         parts = [f"exit_code: {proc.returncode}"]
         stdout = stdout or ""

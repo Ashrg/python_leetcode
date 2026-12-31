@@ -1,0 +1,1311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mini-HL 3D Pro — Heuristic Learning Interactive Demo</title>
+  <script src="three.min.js"></script>
+  <script src="demo_data.js"></script>
+  <style>
+    :root {
+      --bg: #0b111e;
+      --panel: #121b2d;
+      --panel-alt: #182338;
+      --border: #253554;
+      --text: #e6eefc;
+      --muted: #8ea3c7;
+      --accent: #38bdf8;
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-columns: 1fr 430px;
+      overflow: hidden;
+    }
+    /* Left 3D Stage */
+    #stage-wrap {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 25%, #172a46 0%, #09101d 100%);
+    }
+    #canvas3d { width: 100%; height: 100%; display: block; cursor: grab; }
+    #canvas3d:active { cursor: grabbing; }
+
+    /* Top Overlay Controls */
+    .hud-top {
+      position: absolute;
+      top: 14px; left: 14px; right: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+    .hud-box {
+      pointer-events: auto;
+      background: rgba(14, 23, 39, 0.86);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+    }
+    select, button {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border-color: #38bdf8;
+      font-weight: 600;
+    }
+    button.active-toggle {
+      border-color: var(--good);
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.15);
+    }
+
+    /* Bottom Gauges Overlay: Tension & Pull Direction Compass */
+    .hud-bottom {
+      position: absolute;
+      bottom: 16px; left: 16px; right: 16px;
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 12px;
+      pointer-events: none;
+    }
+    .gauge-card {
+      pointer-events: auto;
+      background: rgba(14, 23, 39, 0.88);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .gauge-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .bar-track {
+      position: relative;
+      height: 14px;
+      background: #0a101d;
+      border-radius: 7px;
+      border: 1px solid #223250;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 7px;
+      transition: width 0.05s linear;
+    }
+    .bar-marker {
+      position: absolute;
+      top: 0; bottom: 0;
+      width: 2px;
+      background: rgba(255,255,255,0.55);
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-cruise { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .badge-burst  { background: rgba(239,68,68,0.25); color: #fca5a5; }
+    .badge-jump   { background: rgba(250,204,21,0.28); color: #fde047; }
+    .badge-reef   { background: rgba(192,132,252,0.25); color: #e9d5ff; }
+    .badge-charge { background: rgba(251,146,60,0.25); color: #fed7aa; }
+    .badge-tired  { background: rgba(34,197,94,0.20); color: #86efac; }
+
+    /* Compass for Rod Yaw & Force Vector */
+    .compass-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    #compassCanvas, #pitchCanvas {
+      background: #0a101d;
+      border: 1px solid #223250;
+      border-radius: 10px;
+      flex-shrink: 0;
+    }
+
+    /* Right Sidebar: HL Evolution Ledger & Code */
+    #sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .side-section {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .side-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .trial-list {
+      max-height: 175px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .trial-item {
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: var(--panel-alt);
+      border: 1px solid transparent;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .trial-item:hover { border-color: #3b5585; }
+    .trial-item.selected { border-color: var(--accent); background: #1c2c49; }
+    .trial-accepted { color: var(--good); font-weight: 600; }
+    .trial-rejected { color: var(--muted); text-decoration: line-through; }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      padding: 8px 14px 0;
+      background: var(--panel);
+    }
+    .tab-btn {
+      padding: 5px 11px;
+      border-radius: 6px 6px 0 0;
+      border-bottom: none;
+      font-size: 12px;
+    }
+    .tab-btn.active {
+      background: #0a101c;
+      color: var(--accent);
+      border-color: var(--border);
+    }
+    .code-pane {
+      flex: 1;
+      background: #0a101c;
+      padding: 12px 14px;
+      overflow: auto;
+      font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      white-space: pre;
+      color: #d6e4ff;
+    }
+  </style>
+</head>
+<body>
+  <!-- Left 3D Viewport -->
+  <div id="stage-wrap">
+    <canvas id="canvas3d"></canvas>
+
+    <!-- Top Controls -->
+    <div class="hud-top">
+      <div class="hud-box">
+        <strong>Mini-HL 3D Pro 在线演示</strong>
+        <span style="color:var(--muted)">|</span>
+        <label>测试鱼池:
+          <select id="seedSelect"></select>
+        </label>
+        <button id="playPauseBtn">暂停</button>
+        <button id="replayBtn">重播本局</button>
+      </div>
+
+      <div class="hud-box">
+        <button id="toggleVectorsBtn" class="active-toggle" title="切换鱼速度方向与鱼竿拉力方向 3D 箭头">
+          3D 速度/拉力矢量: 开
+        </button>
+        <button id="toggleTrailBtn" class="active-toggle" title="切换鱼的水下历史游动轨迹线">
+          鱼游动轨迹: 开
+        </button>
+      </div>
+    </div>
+
+    <!-- Bottom Telemetry & Tension / Pull Direction Gauges -->
+    <div class="hud-bottom">
+      <!-- Tension, Star Drag & Health Gauges -->
+      <div class="gauge-card">
+        <div class="gauge-header">
+          <span>
+            张力 (Tension): <strong id="tensionVal" style="color:#fff">0.00</strong>
+            <span style="font-size:11px;color:var(--muted)">
+              | 线健康: <strong id="lineHpVal" style="color:#86efac">100%</strong>
+              | 挂钩: <strong id="hookVal" style="color:#7dd3fc">100%</strong>
+            </span>
+          </span>
+          <span><strong id="speciesTag" style="color:#fcd34d;margin-right:4px">BASS</strong><span id="fishStateBadge" class="badge badge-cruise">CRUISE</span></span>
+        </div>
+        <div class="bar-track" style="margin-bottom:8px">
+          <div class="bar-marker" style="left:8%" title="松线脱钩线 0.08"></div>
+          <div class="bar-marker" style="left:86%;background:#f59e0b" title="红线磨损区 0.86"></div>
+          <div id="tensionFill" class="bar-fill" style="background:var(--good)"></div>
+        </div>
+
+        <div class="gauge-header">
+          <span>
+            收线(Reel): <strong id="reelVal" style="color:#38bdf8">0.00</strong> |
+            泄力(Drag): <strong id="dragVal" style="color:#c084fc">0.65</strong>
+            <span id="slipTag" style="font-size:11px;color:#fb7185;margin-left:4px"></span>
+          </span>
+          <span>
+            距岸: <strong id="distVal">--</strong>m |
+            深: <strong id="depthVal">--</strong>m |
+            线: <strong id="lineLenVal">--</strong>m |
+            帧: <strong id="frameVal">0</strong>
+          </span>
+        </div>
+        <div class="bar-track" style="height:8px">
+          <div id="reelFill" class="bar-fill" style="background:#38bdf8"></div>
+        </div>
+      </div>
+
+      <!-- Rod Pull Direction & Pitch/Yaw Dual Gauges -->
+      <div class="gauge-card compass-row">
+        <canvas id="compassCanvas" width="72" height="72" title="俯视摆竿方向 (Rod Yaw)"></canvas>
+        <canvas id="pitchCanvas" width="72" height="72" title="侧视挑竿仰角 (Rod Pitch)"></canvas>
+        <div style="font-size:12px;line-height:1.58;flex:1">
+          <div>摆竿(Yaw): <strong id="yawVal" style="color:#a7f3d0">0°</strong> &nbsp; 挑竿(Pitch): <strong id="pitchVal" style="color:#fde047">50°</strong></div>
+          <div>本局得分: <strong id="epScoreVal">0.0</strong> <span id="outcomeTag"></span></div>
+          <div style="font-size:11px;color:var(--muted)">
+            <span id="currentTag" style="color:#38bdf8">水流: 0.0m/s</span> &nbsp;
+            <span style="color:#22c55e">▲拉力</span>
+            <span style="color:#fb7185">▲鱼速</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right HL Showcase Panel -->
+  <aside id="sidebar">
+    <div class="side-section">
+      <div class="side-title">
+        <span>Heuristic Learning 盲测进化对比</span>
+        <span style="font-size:11px;color:#86efac;font-weight:600">零梯度 · 纯代码进化</span>
+      </div>
+      <div id="statusMsg" style="font-size:11.5px;color:var(--muted);line-height:1.45;margin-bottom:8px">
+        点击下方不同阶段的策略，实时对比 3D 物理溜鱼表现、源码复杂度 (AST) 与 20 条陌生 Holdout 鱼终考泛化力。鼠标拖拽可 360° 旋转视角，滚轮缩放。
+      </div>
+      <div id="holdoutBox" style="padding:7px 9px;border-radius:7px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.35);font-size:11.5px;color:#bbf7d0;line-height:1.45"></div>
+    </div>
+
+    <div class="side-section">
+      <div class="side-title">
+        <span>里程碑策略切换 (300 竿盲测预算)</span>
+        <span id="bestScoreTag" style="font-size:12px;color:var(--good)">DEV / Holdout</span>
+      </div>
+      <div id="trialList" class="trial-list" style="max-height:210px"></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="code">策略源码 (policy.py)</button>
+      <button class="tab-btn" data-tab="diag">死因轨迹摘要 (Diagnosis)</button>
+    </div>
+    <pre id="codePane" class="code-pane">Loading...</pre>
+  </aside>
+
+  <script>
+    window.addEventListener('error', (ev) => {
+      const pane = document.getElementById('codePane');
+      const msg = document.getElementById('statusMsg');
+      if (msg) msg.textContent = '前端运行异常: ' + ev.message;
+      if (pane && pane.textContent === 'Loading...') {
+        pane.textContent = '页面脚本执行被拦截或 WebGL 未开启:\n' + ev.message + '\n\n建议在 Chrome/Safari 地址栏直接输入 http://127.0.0.1:8765 并按 Cmd+Shift+R 强制刷新。';
+      }
+    });
+    // =========================================================================
+    // 1. Dual-Mode 3D Engine: Three.js WebGL + Automatic Software-3D Fallback
+    //    (Works at 60fps even when browser hardware acceleration / WebGL is off!)
+    // =========================================================================
+    const canvas = document.getElementById('canvas3d');
+    let renderer = null;
+    let useSoftware3D = false;
+    let ctx2d = null;
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x09111f, 0.018);
+
+    const camera = new THREE.PerspectiveCamera(48, 1, 0.1, 160);
+    // Custom lightweight orbit camera state (drag to rotate, wheel to zoom)
+    const camOrbit = { theta: 0.42, phi: 0.46, radius: 22.0, target: new THREE.Vector3(0, 0.2, 8.5) };
+    function updateCamera() {
+      const x = camOrbit.target.x + camOrbit.radius * Math.cos(camOrbit.phi) * Math.sin(camOrbit.theta);
+      const y = camOrbit.target.y + camOrbit.radius * Math.sin(camOrbit.phi);
+      const z = camOrbit.target.z - camOrbit.radius * Math.cos(camOrbit.phi) * Math.cos(camOrbit.theta);
+      camera.position.set(x, y, z);
+      camera.lookAt(camOrbit.target);
+      camera.updateMatrixWorld(true);
+    }
+    updateCamera();
+
+    try {
+      const probe = document.createElement('canvas');
+      const gl = probe.getContext('webgl') || probe.getContext('experimental-webgl');
+      if (!gl) throw new Error('WebGL disabled in browser');
+      renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    } catch (webglErr) {
+      useSoftware3D = true;
+      ctx2d = canvas.getContext('2d');
+      console.warn('WebGL unavailable, switched to built-in Software 3D Projection:', webglErr.message);
+    }
+
+    let dragging = false, prevX = 0, prevY = 0;
+    canvas.addEventListener('mousedown', e => { dragging = true; prevX = e.clientX; prevY = e.clientY; });
+    window.addEventListener('mouseup', () => { dragging = false; });
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      camOrbit.theta -= (e.clientX - prevX) * 0.007;
+      camOrbit.phi = Math.max(0.08, Math.min(1.35, camOrbit.phi + (e.clientY - prevY) * 0.006));
+      prevX = e.clientX; prevY = e.clientY;
+      updateCamera();
+    });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      camOrbit.radius = Math.max(7, Math.min(48, camOrbit.radius + e.deltaY * 0.02));
+      updateCamera();
+    }, { passive: false });
+
+    // Lighting
+    scene.add(new THREE.AmbientLight(0x8ab4f8, 0.65));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.95);
+    dirLight.position.set(10, 22, -8);
+    scene.add(dirLight);
+
+    // Wooden Dock & Landing Zone Ring (2.2m radius)
+    const dock = new THREE.Mesh(
+      new THREE.BoxGeometry(5.0, 0.5, 4.0),
+      new THREE.MeshStandardMaterial({ color: 0x6b4c35, roughness: 0.85 })
+    );
+    dock.position.set(0, 0.15, -2.0);
+    scene.add(dock);
+
+    const netRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.12, 2.25, 48),
+      new THREE.MeshBasicMaterial({ color: 0x22c55e, side: THREE.DoubleSide, transparent: true, opacity: 0.55 })
+    );
+    netRing.rotation.x = -Math.PI / 2;
+    netRing.position.y = 0.03;
+    scene.add(netRing);
+
+    // Semi-transparent Water Surface + Grid
+    const waterGeo = new THREE.PlaneGeometry(70, 60, 28, 24);
+    waterGeo.rotateX(-Math.PI / 2);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: 0x0ea5e9,
+      transparent: true,
+      opacity: 0.42,
+      roughness: 0.25,
+      metalness: 0.1
+    });
+    const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+    waterMesh.position.set(0, 0, 22);
+    scene.add(waterMesh);
+
+    const grid = new THREE.GridHelper(50, 25, 0x1e3a5f, 0x132640);
+    grid.position.set(0, -0.02, 20);
+    scene.add(grid);
+
+    // Left & Right Underwater Reef Hazard Zones (WebGL)
+    const reefGroup = new THREE.Group();
+    scene.add(reefGroup);
+    let lastReefKey = '';
+    function updateReefMeshes(rl, rr, rzMin) {
+      const key = `${rl}_${rr}_${rzMin}`;
+      if (key === lastReefKey) return;
+      lastReefKey = key;
+      while (reefGroup.children.length) reefGroup.remove(reefGroup.children[0]);
+      const rockMat = new THREE.MeshStandardMaterial({ color: 0x7f1d1d, roughness: 0.9, transparent: true, opacity: 0.72 });
+      const stripMat = new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide, transparent: true, opacity: 0.16 });
+      const lenZ = 28;
+      const centerZ = rzMin + lenZ / 2;
+      const leftStrip = new THREE.Mesh(new THREE.PlaneGeometry(8, lenZ), stripMat);
+      leftStrip.rotation.x = -Math.PI / 2;
+      leftStrip.position.set(rl - 4, 0.02, centerZ);
+      reefGroup.add(leftStrip);
+      const rightStrip = new THREE.Mesh(new THREE.PlaneGeometry(8, lenZ), stripMat);
+      rightStrip.rotation.x = -Math.PI / 2;
+      rightStrip.position.set(rr + 4, 0.02, centerZ);
+      reefGroup.add(rightStrip);
+      for (let z = rzMin + 1.5; z <= rzMin + 24; z += 4.5) {
+        const rL = new THREE.Mesh(new THREE.DodecahedronGeometry(0.95, 0), rockMat);
+        rL.position.set(rl - 0.8, -0.5, z);
+        reefGroup.add(rL);
+        const rR = new THREE.Mesh(new THREE.DodecahedronGeometry(0.95, 0), rockMat);
+        rR.position.set(rr + 0.8, -0.5, z);
+        reefGroup.add(rR);
+      }
+    }
+
+    // Sloping 3D Lakebed Terrain (WebGL)
+    const bedGeo = new THREE.PlaneGeometry(46, 38, 16, 18);
+    bedGeo.rotateX(-Math.PI / 2);
+    const bPos = bedGeo.attributes.position;
+    for (let i = 0; i < bPos.count; i++) {
+      const bz = bPos.getZ(i) + 19;
+      bPos.setY(i, -Math.min(4.2, 0.55 + 0.16 * Math.max(0, bz)));
+    }
+    bedGeo.computeVertexNormals();
+    const bedMesh = new THREE.Mesh(
+      bedGeo,
+      new THREE.MeshStandardMaterial({ color: 0x0b1f36, wireframe: true, transparent: true, opacity: 0.32 })
+    );
+    bedMesh.position.set(0, 0, 19);
+    scene.add(bedMesh);
+
+    // Multi-segment Detailed Fishing Rod (cork grip + reel + tapered carbon blank + bright tip)
+    const ROD_BASE = new THREE.Vector3(0, 1.15, -1.2);
+    const rodGroup = new THREE.Group();
+    scene.add(rodGroup);
+    const corkMat = new THREE.MeshStandardMaterial({ color: 0xc28e5c, roughness: 0.85 });
+    const blankMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.3, metalness: 0.45 });
+    const tipMat = new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0x7c2d12, roughness: 0.25 });
+    const reelMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.75, roughness: 0.25 });
+
+    function updateRodGeometry(tipVec, yawNorm, pitchNorm = 0.3) {
+      while (rodGroup.children.length) {
+        const c = rodGroup.children[0];
+        rodGroup.remove(c);
+        if (c.geometry) c.geometry.dispose();
+      }
+      const yawRad = yawNorm * (55 * Math.PI / 180);
+      const elevRad = (40 + 35 * pitchNorm) * Math.PI / 180;
+      const mid = new THREE.Vector3(
+        Math.sin(yawRad) * Math.cos(elevRad) * 1.35,
+        ROD_BASE.y + Math.sin(elevRad) * 1.45,
+        ROD_BASE.z + Math.cos(yawRad) * Math.cos(elevRad) * 1.35
+      );
+      const curve = new THREE.QuadraticBezierCurve3(ROD_BASE, mid, tipVec);
+      const pts = curve.getPoints(18);
+      const handleCurve = new THREE.CatmullRomCurve3(pts.slice(0, 4));
+      const mainCurve = new THREE.CatmullRomCurve3(pts.slice(3, 15));
+      const tipCurve = new THREE.CatmullRomCurve3(pts.slice(14));
+      rodGroup.add(new THREE.Mesh(new THREE.TubeGeometry(handleCurve, 6, 0.068, 8, false), corkMat));
+      rodGroup.add(new THREE.Mesh(new THREE.TubeGeometry(mainCurve, 12, 0.042, 8, false), blankMat));
+      rodGroup.add(new THREE.Mesh(new THREE.TubeGeometry(tipCurve, 6, 0.024, 8, false), tipMat));
+      const reelMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.14, 12), reelMat);
+      reelMesh.position.copy(pts[3]).add(new THREE.Vector3(0, -0.11, 0));
+      reelMesh.rotation.z = Math.PI / 2;
+      rodGroup.add(reelMesh);
+    }
+
+    // Dynamic Fishing Line (curves with slack when tension low, taut & red when high)
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x22c55e, linewidth: 2 });
+    const lineGeo = new THREE.BufferGeometry();
+    const fishingLine = new THREE.Line(lineGeo, lineMat);
+    scene.add(fishingLine);
+
+    function tensionToColor(t) {
+      if (t < 0.08) return new THREE.Color(0x60a5fa); // slack blue
+      if (t < 0.60) return new THREE.Color(0x22c55e); // safe green
+      if (t < 0.85) return new THREE.Color(0xf59e0b); // warning amber
+      return new THREE.Color(0xef4444);               // critical red
+    }
+
+    function updateFishingLine(tipVec, fishVec, tension) {
+      const sag = Math.max(0, (0.38 - tension) * 2.2); // slack sag downward
+      const mid = tipVec.clone().lerp(fishVec, 0.5);
+      mid.y -= sag;
+      const curve = new THREE.QuadraticBezierCurve3(tipVec, mid, fishVec);
+      const pts = curve.getPoints(22);
+      lineGeo.setFromPoints(pts);
+      lineMat.color.copy(tensionToColor(tension));
+    }
+
+    // Detailed 3D Fish Model (streamlined torso + dorsal fin + pectoral fins + forked tail)
+    const fishGroup = new THREE.Group();
+    const bodyGeo = new THREE.SphereGeometry(0.32, 16, 12);
+    bodyGeo.scale(0.68, 0.95, 2.25);
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.25, metalness: 0.15 });
+    const finMat = new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.4, transparent: true, opacity: 0.85 });
+    const fishBody = new THREE.Mesh(bodyGeo, bodyMat);
+    const dorsalGeo = new THREE.ConeGeometry(0.24, 0.46, 4);
+    dorsalGeo.scale(0.25, 1.0, 1.4);
+    dorsalGeo.translate(0, 0.32, -0.05);
+    const dorsalFin = new THREE.Mesh(dorsalGeo, finMat);
+    const tailGeo = new THREE.ConeGeometry(0.32, 0.52, 4);
+    tailGeo.rotateX(-Math.PI / 2);
+    tailGeo.scale(0.25, 1.25, 1.0);
+    tailGeo.translate(0, 0, -0.82);
+    const fishTail = new THREE.Mesh(tailGeo, finMat);
+    fishGroup.add(fishBody);
+    fishGroup.add(dorsalFin);
+    fishGroup.add(fishTail);
+    scene.add(fishGroup);
+
+    // Burst Splash Ring on Water Surface
+    const splashRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.35, 0.65, 24),
+      new THREE.MeshBasicMaterial({ color: 0xfca5a5, side: THREE.DoubleSide, transparent: true, opacity: 0.0 })
+    );
+    splashRing.rotation.x = -Math.PI / 2;
+    splashRing.position.y = 0.04;
+    scene.add(splashRing);
+
+    // Fish Swimming Trail
+    let showTrail = true;
+    const trailMat = new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.65 });
+    const trailGeo = new THREE.BufferGeometry();
+    const trailLine = new THREE.Line(trailGeo, trailMat);
+    scene.add(trailLine);
+
+    // 3D Force & Velocity Arrows (Toggleable!)
+    let showVectors = true;
+    const pullArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, -1), new THREE.Vector3(), 2, 0x22c55e, 0.45, 0.28);
+    const velArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(), 2, 0xfb7185, 0.45, 0.28);
+    scene.add(pullArrow);
+    scene.add(velArrow);
+
+    // =========================================================================
+    // 2. Replay State, HUD Gauges & API Integration
+    // =========================================================================
+    let frames = [];
+    let frameIdx = 0;
+    let playing = true;
+    let currentTab = 'code';
+    let cachedCode = '';
+    let cachedDiag = '';
+    let selectedTrialId = null;
+
+    const seedSelect = document.getElementById('seedSelect');
+    for (let s = 0; s < 10; s++) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      opt.textContent = `Seed ${s} 号训练鱼`;
+      seedSelect.appendChild(opt);
+    }
+
+    function drawCompass(yawNorm, reelForce, tension) {
+      const c = document.getElementById('compassCanvas');
+      const ctx = c.getContext('2d');
+      const cx = 36, cy = 50, r = 30;
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.fillStyle = '#64748b';
+      ctx.font = '9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('摆竿 Yaw', cx, 11);
+
+      ctx.strokeStyle = '#263a5e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -Math.PI * 0.80, -Math.PI * 0.20);
+      ctx.stroke();
+
+      const ang = -Math.PI / 2 + yawNorm * (55 * Math.PI / 180);
+      const len = 14 + 16 * Math.min(1, tension);
+      ctx.strokeStyle = tension >= 0.86 ? '#ef4444' : '#22c55e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(ang) * len, cy + Math.sin(ang) * len);
+      ctx.stroke();
+
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawPitchGauge(pitchNorm, tension, isAirborne) {
+      const c = document.getElementById('pitchCanvas');
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.fillStyle = '#64748b';
+      ctx.font = '9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('挑竿 Pitch', 36, 11);
+
+      // Water horizon line
+      ctx.strokeStyle = 'rgba(14,165,233,0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(6, 56);
+      ctx.lineTo(66, 56);
+      ctx.stroke();
+
+      const bx = 14, by = 52;
+      const elevDeg = 40 + 35 * pitchNorm;
+      const rad = elevDeg * Math.PI / 180;
+      const bend = Math.min(1, Math.max(0, tension)) * 18 * Math.PI / 180;
+      const mx = bx + Math.cos(rad) * 22;
+      const my = by - Math.sin(rad) * 22;
+      const tx = bx + Math.cos(rad - bend) * 44;
+      const ty = by - Math.sin(rad - bend) * 44;
+
+      // Curved rod side silhouette
+      ctx.strokeStyle = isAirborne ? '#facc15' : '#f1f5f9';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(mx, my, tx, ty);
+      ctx.stroke();
+
+      // Orange sensitive tip dot
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.arc(tx, ty, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function applyFrame(idx) {
+      if (!frames.length) return;
+      const f = frames[Math.min(idx, frames.length - 1)];
+      const fishVec = new THREE.Vector3(f.fish[0], f.fish[1], f.fish[2]);
+      const tipVec = new THREE.Vector3(f.rod_tip[0], f.rod_tip[1], f.rod_tip[2]);
+      const velVec = new THREE.Vector3(f.fish_vel[0], f.fish_vel[1], f.fish_vel[2]);
+
+      // Update Reefs, Rod & Line
+      const rl = f.reef_left_x ?? -7.5, rr = f.reef_right_x ?? 7.5, rzm = f.reef_z_min ?? 5.5;
+      updateReefMeshes(rl, rr, rzm);
+      updateRodGeometry(tipVec, f.rod_yaw, f.rod_pitch ?? 0.3);
+      updateFishingLine(tipVec, fishVec, f.tension);
+
+      // Update Fish pose & color by ethological state
+      fishGroup.position.copy(fishVec);
+      if (velVec.lengthSq() > 0.01) {
+        fishGroup.lookAt(fishVec.clone().add(velVec));
+      }
+      fishTail.rotation.y = Math.sin(idx * 0.75) * ((f.fish_state === 'BURST' || f.fish_state === 'JUMP') ? 0.58 : 0.25);
+      if (f.fish_state === 'JUMP' || f.fish[1] > 0) {
+        bodyMat.color.setHex(0xfacc15);
+        splashRing.material.color.setHex(0xffffff);
+        splashRing.position.set(fishVec.x, 0.04, fishVec.z);
+        splashRing.material.opacity = 0.85;
+        const s = 1.0 + (idx % 6) * 0.20;
+        splashRing.scale.set(s, s, 1);
+      } else if (f.fish_state === 'BURST' || f.fish_state === 'DIVE_REEF') {
+        bodyMat.color.setHex(f.fish_state === 'DIVE_REEF' ? 0xc084fc : 0xf97316);
+        splashRing.material.color.setHex(0xfca5a5);
+        splashRing.position.set(fishVec.x, 0.04, fishVec.z);
+        splashRing.material.opacity = 0.65;
+        const s = 0.8 + (idx % 8) * 0.14;
+        splashRing.scale.set(s, s, 1);
+      } else {
+        bodyMat.color.setHex(f.fish_state === 'TIRED' ? 0x34d399 : (f.fish_state === 'CHARGE' ? 0xfb923c : 0x38bdf8));
+        splashRing.material.opacity = 0.0;
+      }
+
+      // Update Swimming Trail (up to current frame)
+      trailLine.visible = showTrail;
+      if (showTrail) {
+        const start = Math.max(0, idx - 85);
+        const pts = [];
+        for (let i = start; i <= idx; i++) {
+          const fp = frames[i].fish;
+          pts.push(new THREE.Vector3(fp[0], fp[1], fp[2]));
+        }
+        trailGeo.setFromPoints(pts);
+      }
+
+      // Update 3D Velocity & Rod Pull Force Arrows
+      pullArrow.visible = showVectors;
+      velArrow.visible = showVectors;
+      if (showVectors) {
+        const pullDir = tipVec.clone().sub(fishVec).normalize();
+        pullArrow.position.copy(fishVec);
+        pullArrow.setDirection(pullDir);
+        pullArrow.setLength(Math.max(0.5, f.tension * 3.6), 0.45, 0.25);
+
+        const speed = velVec.length();
+        velArrow.position.copy(fishVec);
+        if (speed > 0.05) {
+          velArrow.setDirection(velVec.clone().normalize());
+          velArrow.setLength(Math.min(4.0, 0.5 + speed * 0.75), 0.45, 0.25);
+        } else {
+          velArrow.setLength(0.01, 0.01, 0.01);
+        }
+      }
+
+      // Update HUD Gauges
+      const tPct = Math.min(100, Math.max(0, f.tension * 100));
+      document.getElementById('tensionVal').textContent = f.tension.toFixed(2);
+      const tFill = document.getElementById('tensionFill');
+      tFill.style.width = `${tPct}%`;
+      tFill.style.background = f.tension >= 0.86 ? 'var(--bad)' : (f.tension >= 0.60 ? 'var(--warn)' : (f.tension < 0.08 ? '#60a5fa' : 'var(--good)'));
+
+      const lh = Math.round((f.line_health ?? 1) * 100);
+      const hh = Math.round((f.hook_hold ?? 1) * 100);
+      const lhEl = document.getElementById('lineHpVal');
+      lhEl.textContent = `${lh}%`;
+      lhEl.style.color = lh < 45 ? '#ef4444' : (lh < 75 ? '#f59e0b' : '#86efac');
+      const hhEl = document.getElementById('hookVal');
+      hhEl.textContent = `${hh}%`;
+      hhEl.style.color = hh < 45 ? '#ef4444' : (hh < 75 ? '#f59e0b' : '#7dd3fc');
+
+      const reel = f.reel_force ?? 0;
+      const drag = f.drag_setting ?? 0.65;
+      const slip = f.drag_slip_rate ?? 0;
+      document.getElementById('reelVal').textContent = reel.toFixed(2);
+      document.getElementById('dragVal').textContent = drag.toFixed(2);
+      document.getElementById('slipTag').textContent = slip > 0.05 ? `⚡泄力出线 ${slip.toFixed(1)}m/s` : '';
+      document.getElementById('reelFill').style.width = `${Math.min(100, reel * 100)}%`;
+
+      const dist = Math.hypot(f.fish[0], f.fish[2]);
+      document.getElementById('distVal').textContent = dist.toFixed(1);
+      document.getElementById('depthVal').textContent = f.fish[1].toFixed(2);
+      document.getElementById('lineLenVal').textContent = f.line_length.toFixed(1);
+      document.getElementById('frameVal').textContent = `${f.step}/${frames[frames.length - 1].step}`;
+      document.getElementById('yawVal').textContent = `${Math.round(f.rod_yaw * 55)}°`;
+      document.getElementById('pitchVal').textContent = `${Math.round(40 + 35 * (f.rod_pitch ?? 0.3))}°`;
+      document.getElementById('epScoreVal').textContent = (f.reward ?? 0).toFixed(1);
+      document.getElementById('speciesTag').textContent = f.species || 'FISH';
+
+      const badge = document.getElementById('fishStateBadge');
+      badge.textContent = f.fish_state;
+      const stCls = {
+        BURST: 'badge-burst', JUMP: 'badge-jump', DIVE_REEF: 'badge-reef',
+        CHARGE: 'badge-charge', TIRED: 'badge-tired', CRUISE: 'badge-cruise'
+      }[f.fish_state] || 'badge-cruise';
+      badge.className = 'badge ' + stCls;
+
+      const outTag = document.getElementById('outcomeTag');
+      if (f.outcome && f.outcome !== 'running') {
+        const map = {
+          landed: ['✅ 成功抄网上岸!', '#22c55e'],
+          line_break: ['💥 鱼线绷断!', '#ef4444'],
+          snagged_reef: ['🪨 钻礁磨断挂底!', '#c084fc'],
+          hook_thrown: ['💨 跃水/松线脱钩!', '#f59e0b'],
+          spooled: ['🧵 线杯跑空!', '#fb7185'],
+          escaped: ['💨 脱钩逃跑!', '#f59e0b'],
+          timeout: ['⏱️ 超时未拉回', '#94a3b8']
+        };
+        const [txt, col] = map[f.outcome] || [f.outcome, '#fff'];
+        outTag.textContent = txt;
+        outTag.style.color = col;
+      } else {
+        outTag.textContent = '';
+      }
+
+      const cx = f.current_x ?? 0;
+      const cTag = document.getElementById('currentTag');
+      if (cTag) {
+        const arrow = Math.abs(cx) < 0.04 ? '·' : (cx > 0 ? '→' : '←');
+        cTag.textContent = `水流 ${arrow}${Math.abs(cx).toFixed(2)}m/s`;
+      }
+      drawCompass(f.rod_yaw, reel, f.tension);
+      drawPitchGauge(f.rod_pitch ?? 0.3, f.tension, f.fish_state === 'JUMP' || f.fish[1] > 0);
+    }
+
+    function refreshCodePane() {
+      document.getElementById('codePane').textContent = currentTab === 'code' ? cachedCode : cachedDiag;
+    }
+
+    const DEMO = window.__MINI_HL_DEMO__;
+    const OUTCOME_ICON = {
+      landed: '✅', line_break: '💥', snagged_reef: '🪨',
+      hook_thrown: '💨', spooled: '🧵', timeout: '⏱️'
+    };
+    let activeStratId = 'antigravity';
+
+    function getActiveStrategy() {
+      return DEMO.strategies.find(s => s.id === activeStratId) || DEMO.strategies[0];
+    }
+
+    function populateSeedsForStrategy(strat) {
+      const prev = Number(seedSelect.value) || 0;
+      seedSelect.innerHTML = '';
+      strat.seeds.forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = String(m.seed);
+        const icon = OUTCOME_ICON[m.outcome] || '•';
+        const sign = m.score >= 0 ? '+' : '';
+        opt.textContent = `${icon} Seed ${m.seed} · ${m.species} (${sign}${m.score.toFixed(1)})`;
+        seedSelect.appendChild(opt);
+      });
+      seedSelect.value = String(prev);
+    }
+
+    function renderShowcaseList() {
+      const listEl = document.getElementById('trialList');
+      listEl.innerHTML = '';
+      const active = getActiveStrategy();
+
+      const hBox = document.getElementById('holdoutBox');
+      const dSign = active.dev_score >= 0 ? '+' : '';
+      const hSign = active.holdout_score >= 0 ? '+' : '';
+      hBox.innerHTML = `<strong>${active.name}</strong> (${active.code_lines} 行 · AST ${active.ast_nodes})<br/>`
+        + `DEV 10条鱼: <strong>${dSign}${active.dev_score.toFixed(2)}</strong> (${active.dev_landed}/10 上岸) &nbsp;|&nbsp; `
+        + `Holdout 20条陌生鱼: <strong>${hSign}${active.holdout_score.toFixed(2)}</strong> (${active.holdout_landed}/20 上岸)`;
+
+      DEMO.strategies.forEach(s => {
+        const div = document.createElement('div');
+        div.className = 'trial-item' + (s.id === activeStratId ? ' selected' : '');
+        const ds = s.dev_score >= 0 ? '+' : '';
+        const hs = s.holdout_score >= 0 ? '+' : '';
+        div.innerHTML = `
+          <div>
+            <div style="font-weight:700;color:${s.id === 'antigravity' ? '#86efac' : (s.id === 'deepseek' ? '#7dd3fc' : '#cbd5e1')}">${s.name}</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px">${s.subtitle}</div>
+          </div>
+          <div style="text-align:right;flex-shrink:0;margin-left:8px">
+            <div><strong>${ds}${s.dev_score.toFixed(1)}</strong> <span style="color:var(--muted);font-size:11px">(${s.dev_landed}/10)</span></div>
+            <div style="font-size:11px;color:#fcd34d">Holdout ${hs}${s.holdout_score.toFixed(1)} (${s.holdout_landed}/20)</div>
+          </div>
+        `;
+        div.onclick = () => {
+          activeStratId = s.id;
+          renderShowcaseList();
+          populateSeedsForStrategy(s);
+          loadDemoReplay(Number(seedSelect.value));
+        };
+        listEl.appendChild(div);
+      });
+    }
+
+    function loadDemoReplay(seed) {
+      const strat = getActiveStrategy();
+      frames = strat.replays[String(seed)] || [];
+      frameIdx = 0;
+      playing = true;
+      document.getElementById('playPauseBtn').textContent = '暂停';
+      cachedCode = strat.code || '';
+      cachedDiag = strat.diagnosis || '';
+      refreshCodePane();
+      if (frames.length > 0) applyFrame(0);
+    }
+
+    // UI Events
+    seedSelect.onchange = () => loadDemoReplay(Number(seedSelect.value));
+    document.getElementById('playPauseBtn').onclick = (e) => {
+      playing = !playing;
+      e.target.textContent = playing ? '暂停' : '继续';
+    };
+    document.getElementById('replayBtn').onclick = () => { frameIdx = 0; playing = true; document.getElementById('playPauseBtn').textContent = '暂停'; };
+
+    document.getElementById('toggleVectorsBtn').onclick = (e) => {
+      showVectors = !showVectors;
+      e.target.textContent = `3D 速度/拉力矢量: ${showVectors ? '开' : '关'}`;
+      e.target.classList.toggle('active-toggle', showVectors);
+      applyFrame(Math.floor(frameIdx));
+    };
+    document.getElementById('toggleTrailBtn').onclick = (e) => {
+      showTrail = !showTrail;
+      e.target.textContent = `鱼游动轨迹: ${showTrail ? '开' : '关'}`;
+      e.target.classList.toggle('active-toggle', showTrail);
+      applyFrame(Math.floor(frameIdx));
+    };
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentTab = btn.dataset.tab;
+        refreshCodePane();
+      };
+    });
+
+    // Resize & Animation Loop (WebGL or Software-3D Projection Fallback)
+    let viewW = 800, viewH = 600;
+    function onResize() {
+      viewW = canvas.parentElement.clientWidth;
+      viewH = canvas.parentElement.clientHeight;
+      camera.aspect = viewW / Math.max(1, viewH);
+      camera.updateProjectionMatrix();
+      updateCamera();
+      if (!useSoftware3D && renderer) {
+        renderer.setSize(viewW, viewH, false);
+      } else {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(viewW * dpr);
+        canvas.height = Math.floor(viewH * dpr);
+        if (ctx2d) ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+    }
+    window.addEventListener('resize', onResize);
+    onResize();
+
+    // Project a 3D THREE.Vector3 into 2D screen coordinates using THREE.PerspectiveCamera
+    function proj3D(v) {
+      const p = v.clone().project(camera);
+      if (p.z > 1.0) return null; // behind camera near/far clip
+      return {
+        x: (p.x * 0.5 + 0.5) * viewW,
+        y: (-p.y * 0.5 + 0.5) * viewH,
+        z: p.z
+      };
+    }
+
+    function stroke3DPath(pts3d, color, width = 1.5, close = false) {
+      const proj = pts3d.map(proj3D);
+      ctx2d.strokeStyle = color;
+      ctx2d.lineWidth = width;
+      ctx2d.beginPath();
+      let started = false;
+      for (const p of proj) {
+        if (!p) { started = false; continue; }
+        if (!started) { ctx2d.moveTo(p.x, p.y); started = true; }
+        else ctx2d.lineTo(p.x, p.y);
+      }
+      if (close && started) ctx2d.closePath();
+      ctx2d.stroke();
+    }
+
+    function fill3DPoly(pts3d, fillStyle, strokeStyle = null) {
+      const proj = pts3d.map(proj3D);
+      if (proj.some(p => !p)) return;
+      ctx2d.fillStyle = fillStyle;
+      ctx2d.beginPath();
+      ctx2d.moveTo(proj[0].x, proj[0].y);
+      for (let i = 1; i < proj.length; i++) ctx2d.lineTo(proj[i].x, proj[i].y);
+      ctx2d.closePath();
+      ctx2d.fill();
+      if (strokeStyle) {
+        ctx2d.strokeStyle = strokeStyle;
+        ctx2d.lineWidth = 1;
+        ctx2d.stroke();
+      }
+    }
+
+    function draw3DArrow2D(origin3d, dir3d, length, color) {
+      const end3d = origin3d.clone().add(dir3d.clone().normalize().multiplyScalar(length));
+      const p0 = proj3D(origin3d);
+      const p1 = proj3D(end3d);
+      if (!p0 || !p1) return;
+      ctx2d.strokeStyle = color;
+      ctx2d.fillStyle = color;
+      ctx2d.lineWidth = 2.4;
+      ctx2d.beginPath();
+      ctx2d.moveTo(p0.x, p0.y);
+      ctx2d.lineTo(p1.x, p1.y);
+      ctx2d.stroke();
+      const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+      const head = 8;
+      ctx2d.beginPath();
+      ctx2d.moveTo(p1.x, p1.y);
+      ctx2d.lineTo(p1.x - head * Math.cos(ang - 0.42), p1.y - head * Math.sin(ang - 0.42));
+      ctx2d.lineTo(p1.x - head * Math.cos(ang + 0.42), p1.y - head * Math.sin(ang + 0.42));
+      ctx2d.closePath();
+      ctx2d.fill();
+    }
+
+    function lakebedY(z) {
+      return -Math.min(4.2, 0.55 + 0.16 * Math.max(0, z));
+    }
+
+    function drawRock3D(cx, cz, radius, colorTop, colorSide) {
+      const by = lakebedY(cz);
+      const topY = Math.min(-0.08, by + radius * 1.45);
+      const peak = new THREE.Vector3(cx, topY, cz);
+      const basePts = [
+        new THREE.Vector3(cx - radius, by, cz - radius * 0.7),
+        new THREE.Vector3(cx + radius * 0.9, by, cz - radius * 0.6),
+        new THREE.Vector3(cx + radius, by, cz + radius * 0.8),
+        new THREE.Vector3(cx - radius * 0.85, by, cz + radius * 0.7)
+      ];
+      fill3DPoly([basePts[0], basePts[1], peak], colorTop, 'rgba(239,68,68,0.45)');
+      fill3DPoly([basePts[1], basePts[2], peak], colorSide, 'rgba(239,68,68,0.35)');
+      fill3DPoly([basePts[2], basePts[3], peak], colorSide, 'rgba(127,29,29,0.5)');
+    }
+
+    function renderSoftware3DScene() {
+      if (!ctx2d) return;
+      ctx2d.clearRect(0, 0, viewW, viewH);
+      camera.updateMatrixWorld(true);
+
+      const f0 = frames.length ? frames[Math.min(frameIdx, frames.length - 1)] : null;
+
+      // 0. Sloping 3D Underwater Lakebed Terrain Grid
+      for (let x = -16; x <= 16; x += 4) {
+        const bedPts = [];
+        for (let z = 0; z <= 36; z += 4) bedPts.push(new THREE.Vector3(x, lakebedY(z), z));
+        stroke3DPath(bedPts, 'rgba(15,65,98,0.38)', 1.0);
+      }
+      for (let z = 4; z <= 36; z += 4) {
+        const by = lakebedY(z);
+        stroke3DPath([new THREE.Vector3(-16, by, z), new THREE.Vector3(16, by, z)], 'rgba(15,65,98,0.32)', 1.0);
+      }
+
+      // 1. 3D Water Surface Grid (z: 0..38, x: -18..18)
+      for (let x = -18; x <= 18; x += 3) {
+        stroke3DPath([new THREE.Vector3(x, 0, -2), new THREE.Vector3(x, 0, 38)], 'rgba(56,189,248,0.16)', 1);
+      }
+      for (let z = -2; z <= 38; z += 3) {
+        stroke3DPath([new THREE.Vector3(-18, 0, z), new THREE.Vector3(18, 0, z)], 'rgba(56,189,248,0.16)', 1);
+      }
+
+      // 1b. Animated Water Current Streaks (drifting with current_x)
+      const curX = f0?.current_x ?? 0;
+      if (Math.abs(curX) > 0.03) {
+        const tAnim = (performance.now() * 0.001) * curX * 2.8;
+        const dirSign = curX > 0 ? 1 : -1;
+        for (let row = 0; row < 5; row++) {
+          const z = 5.5 + row * 5.2;
+          const xStart = ((((row * 7.3 + tAnim) % 14) + 14) % 14) - 7;
+          const pA = new THREE.Vector3(xStart, 0.02, z);
+          const pB = new THREE.Vector3(xStart + dirSign * 1.6, 0.02, z);
+          stroke3DPath([pA, pB], 'rgba(125,211,252,0.38)', 1.5);
+        }
+      }
+
+      // 2. Green Landing Net Ring (radius 2.4m)
+      const ringPts = [];
+      for (let i = 0; i <= 40; i++) {
+        const a = (i / 40) * Math.PI * 2;
+        ringPts.push(new THREE.Vector3(Math.cos(a) * 2.4, 0.03, Math.sin(a) * 2.4));
+      }
+      stroke3DPath(ringPts, 'rgba(34,197,94,0.75)', 2.5);
+
+      // 2b. Left & Right Reef Danger Zones + 3D Jagged Reef Rocks
+      const rl = f0?.reef_left_x ?? -7.5, rr = f0?.reef_right_x ?? 7.5, rzm = f0?.reef_z_min ?? 5.5;
+      fill3DPoly([
+        new THREE.Vector3(rl - 7, 0.02, rzm), new THREE.Vector3(rl, 0.02, rzm),
+        new THREE.Vector3(rl, 0.02, 34), new THREE.Vector3(rl - 7, 0.02, 34)
+      ], 'rgba(239,68,68,0.14)', 'rgba(239,68,68,0.68)');
+      fill3DPoly([
+        new THREE.Vector3(rr, 0.02, rzm), new THREE.Vector3(rr + 7, 0.02, rzm),
+        new THREE.Vector3(rr + 7, 0.02, 34), new THREE.Vector3(rr, 0.02, 34)
+      ], 'rgba(239,68,68,0.14)', 'rgba(239,68,68,0.68)');
+      for (let z = rzm + 2.0; z <= 28; z += 5.5) {
+        drawRock3D(rl - 1.3, z, 1.25, 'rgba(127,29,29,0.72)', 'rgba(69,10,10,0.78)');
+        drawRock3D(rr + 1.3, z, 1.25, 'rgba(127,29,29,0.72)', 'rgba(69,10,10,0.78)');
+      }
+
+      // 3. Wooden Dock 3D Planks
+      fill3DPoly([
+        new THREE.Vector3(-2.6, 0.4, -4.0), new THREE.Vector3(2.6, 0.4, -4.0),
+        new THREE.Vector3(2.6, 0.4, 0.0), new THREE.Vector3(-2.6, 0.4, 0.0)
+      ], '#6b4c35', '#9a7150');
+      for (let pz = -3.4; pz <= -0.4; pz += 0.6) {
+        stroke3DPath([new THREE.Vector3(-2.6, 0.41, pz), new THREE.Vector3(2.6, 0.41, pz)], 'rgba(42,27,16,0.45)', 1.0);
+      }
+
+      if (!frames.length) return;
+      const idx = Math.min(frameIdx, frames.length - 1);
+      const f = frames[idx];
+      const fishVec = new THREE.Vector3(f.fish[0], f.fish[1], f.fish[2]);
+      const tipVec = new THREE.Vector3(f.rod_tip[0], f.rod_tip[1], f.rod_tip[2]);
+      const velVec = new THREE.Vector3(f.fish_vel[0], f.fish_vel[1], f.fish_vel[2]);
+      const isAir = f.fish_state === 'JUMP' || f.fish[1] > 0;
+
+      // 4. Fish Underwater Trail
+      if (showTrail && idx > 0) {
+        const tPts = [];
+        for (let i = Math.max(0, idx - 85); i <= idx; i++) {
+          const fp = frames[i].fish;
+          tPts.push(new THREE.Vector3(fp[0], fp[1], fp[2]));
+        }
+        stroke3DPath(tPts, 'rgba(125,211,252,0.58)', 1.8);
+      }
+
+      // 4b. Depth / Airborne Vertical Drop-Line & Shadow Ellipse
+      const surfProj = new THREE.Vector3(fishVec.x, 0.02, fishVec.z);
+      const bedProj = new THREE.Vector3(fishVec.x, lakebedY(fishVec.z) + 0.03, fishVec.z);
+      if (isAir) {
+        ctx2d.setLineDash([4, 4]);
+        stroke3DPath([fishVec, surfProj], 'rgba(250,204,21,0.85)', 1.8);
+        ctx2d.setLineDash([]);
+      } else {
+        ctx2d.setLineDash([3, 4]);
+        stroke3DPath([fishVec, bedProj], 'rgba(148,163,184,0.32)', 1.0);
+        ctx2d.setLineDash([]);
+        const shPts = [];
+        for (let i = 0; i <= 14; i++) {
+          const a = (i / 14) * Math.PI * 2;
+          shPts.push(new THREE.Vector3(fishVec.x + Math.cos(a) * 0.45, bedProj.y, fishVec.z + Math.sin(a) * 0.28));
+        }
+        fill3DPoly(shPts, 'rgba(2,6,23,0.45)');
+      }
+
+      // 5. Burst / Airborne Jump Splash Rings (concentric white spray when airborne!)
+      if (isAir || f.fish_state === 'BURST' || f.fish_state === 'DIVE_REEF') {
+        const rings = isAir ? 2 : 1;
+        for (let k = 0; k < rings; k++) {
+          const spPts = [];
+          const sr = (isAir ? 0.65 + k * 0.55 : 0.55) + ((idx + k * 3) % 8) * 0.12;
+          for (let i = 0; i <= 24; i++) {
+            const a = (i / 24) * Math.PI * 2;
+            spPts.push(new THREE.Vector3(fishVec.x + Math.cos(a) * sr, 0.04, fishVec.z + Math.sin(a) * sr));
+          }
+          stroke3DPath(spPts, isAir ? 'rgba(255,255,255,0.90)' : 'rgba(252,165,165,0.78)', isAir ? 2.4 : 1.9);
+        }
+      }
+
+      // 6. Sleek Multi-Part 3D Fish (streamlined body + dorsal fin + pectoral fins + forked wagging tail + eye!)
+      const dir = velVec.lengthSq() > 0.02 ? velVec.clone().normalize() : new THREE.Vector3(0, 0, 1);
+      const up = new THREE.Vector3(0, 1, 0);
+      let side = new THREE.Vector3().crossVectors(up, dir);
+      if (side.lengthSq() < 0.01) side = new THREE.Vector3(1, 0, 0);
+      side.normalize();
+      const fishUp = new THREE.Vector3().crossVectors(dir, side).normalize();
+
+      const wagAmp = (isAir || f.fish_state === 'BURST') ? 0.34 : 0.15;
+      const wag = Math.sin(idx * 0.85) * wagAmp;
+
+      const nose = fishVec.clone().addScaledVector(dir, 0.78);
+      const headL = fishVec.clone().addScaledVector(dir, 0.38).addScaledVector(side, 0.24);
+      const headR = fishVec.clone().addScaledVector(dir, 0.38).addScaledVector(side, -0.24);
+      const midL = fishVec.clone().addScaledVector(dir, -0.08).addScaledVector(side, 0.30);
+      const midR = fishVec.clone().addScaledVector(dir, -0.08).addScaledVector(side, -0.30);
+      const peduncle = fishVec.clone().addScaledVector(dir, -0.58).addScaledVector(side, wag * 0.45);
+      const tailTop = fishVec.clone().addScaledVector(dir, -1.02).addScaledVector(side, wag).addScaledVector(fishUp, 0.28);
+      const tailMid = fishVec.clone().addScaledVector(dir, -0.82).addScaledVector(side, wag * 0.85);
+      const tailBot = fishVec.clone().addScaledVector(dir, -1.02).addScaledVector(side, wag).addScaledVector(fishUp, -0.26);
+
+      const speciesPalette = {
+        BASS: ['#10b981', '#a7f3d0'],
+        CARP: ['#d97706', '#fde68a'],
+        PIKE: ['#0284c7', '#bae6fd'],
+        TROUT: ['#06b6d4', '#f9a8d4']
+      };
+      const [spMain, spFin] = speciesPalette[f.species] || ['#38bdf8', '#e0f2fe'];
+      const bodyCol = isAir ? '#facc15' :
+                      (f.fish_state === 'DIVE_REEF' ? '#c084fc' :
+                      (f.fish_state === 'BURST' ? '#f97316' :
+                      (f.fish_state === 'CHARGE' ? '#fb923c' :
+                      (f.fish_state === 'TIRED' ? '#34d399' : spMain))));
+
+      // Pectoral side fins
+      const pecL = fishVec.clone().addScaledVector(dir, 0.05).addScaledVector(side, 0.56).addScaledVector(fishUp, -0.08);
+      const pecR = fishVec.clone().addScaledVector(dir, 0.05).addScaledVector(side, -0.56).addScaledVector(fishUp, -0.08);
+      fill3DPoly([headL, midL, pecL], spFin, 'rgba(255,255,255,0.4)');
+      fill3DPoly([headR, midR, pecR], spFin, 'rgba(255,255,255,0.4)');
+
+      // Forked crescent tail fin
+      fill3DPoly([peduncle, tailTop, tailMid, tailBot], spFin, '#ffffff');
+
+      // Main streamlined fish torso
+      fill3DPoly([nose, headL, midL, peduncle, midR, headR], bodyCol, '#f8fafc');
+
+      // Dorsal fin crest
+      const dFront = fishVec.clone().addScaledVector(dir, 0.22).addScaledVector(fishUp, 0.14);
+      const dPeak = fishVec.clone().addScaledVector(dir, -0.10).addScaledVector(fishUp, 0.44);
+      const dBack = fishVec.clone().addScaledVector(dir, -0.36).addScaledVector(fishUp, 0.12);
+      fill3DPoly([dFront, dPeak, dBack], spFin, 'rgba(255,255,255,0.65)');
+
+      // Bright fish eye
+      const eyePt = proj3D(fishVec.clone().addScaledVector(dir, 0.48).addScaledVector(fishUp, 0.08));
+      if (eyePt) {
+        ctx2d.fillStyle = '#0f172a';
+        ctx2d.beginPath(); ctx2d.arc(eyePt.x, eyePt.y, 2.5, 0, Math.PI * 2); ctx2d.fill();
+        ctx2d.fillStyle = '#ffffff';
+        ctx2d.beginPath(); ctx2d.arc(eyePt.x + 0.7, eyePt.y - 0.7, 1.0, 0, Math.PI * 2); ctx2d.fill();
+      }
+
+      // 7. 3D Force & Velocity Vectors
+      if (showVectors) {
+        const pullDir = tipVec.clone().sub(fishVec);
+        draw3DArrow2D(fishVec, pullDir, Math.max(0.6, f.tension * 3.6), '#22c55e');
+        if (velVec.length() > 0.05) {
+          draw3DArrow2D(fishVec, velVec, Math.min(4.0, 0.5 + velVec.length() * 0.75), '#fb7185');
+        }
+      }
+
+      // 8. Curved Fishing Line (with tension sag & warning colors)
+      const sag = Math.max(0, (0.38 - f.tension) * 2.2);
+      const lineMid = tipVec.clone().lerp(fishVec, 0.5);
+      lineMid.y -= sag;
+      const linePts = new THREE.QuadraticBezierCurve3(tipVec, lineMid, fishVec).getPoints(22);
+      const lineHex = '#' + tensionToColor(f.tension).getHexString();
+      stroke3DPath(linePts, lineHex, f.tension >= 0.86 ? 2.8 : 1.9);
+
+      // 9. Pro-Crafted Tapered 3D Fishing Rod (Cork Grip + Spinning Reel + Carbon Blank + Guides + Hi-Vis Tip!)
+      const yawRad = f.rod_yaw * (55 * Math.PI / 180);
+      const elevRad = (40 + 35 * (f.rod_pitch ?? 0.3)) * Math.PI / 180;
+      const rodMid = new THREE.Vector3(
+        Math.sin(yawRad) * Math.cos(elevRad) * 1.35,
+        ROD_BASE.y + Math.sin(elevRad) * 1.45,
+        ROD_BASE.z + Math.cos(yawRad) * Math.cos(elevRad) * 1.35
+      );
+      const rodPts = new THREE.QuadraticBezierCurve3(ROD_BASE, rodMid, tipVec).getPoints(20);
+      // Cork handle grip (segments 0..4)
+      stroke3DPath(rodPts.slice(0, 5), '#c28e5c', 8.0);
+      // Tapered graphite carbon blank (segments 4..16)
+      stroke3DPath(rodPts.slice(4, 17), '#cbd5e1', 4.6);
+      stroke3DPath(rodPts.slice(4, 17), '#475569', 2.4);
+      // High-visibility sensitive neon-orange rod tip (segments 16..20)
+      stroke3DPath(rodPts.slice(16), '#f97316', 2.8);
+
+      // Metallic Spinning Reel + Drag-Slip Glow
+      const reelPt = proj3D(rodPts[4].clone().add(new THREE.Vector3(0, -0.14, 0)));
+      if (reelPt) {
+        const slipping = (f.drag_slip_rate ?? 0) > 0.05;
+        ctx2d.fillStyle = '#334155';
+        ctx2d.strokeStyle = slipping ? '#fb7185' : '#38bdf8';
+        ctx2d.lineWidth = slipping ? 2.4 : 1.5;
+        ctx2d.beginPath(); ctx2d.arc(reelPt.x, reelPt.y, 6.2, 0, Math.PI * 2); ctx2d.fill(); ctx2d.stroke();
+      }
+      // Rod line-guide rings
+      for (const gi of [8, 12, 16, 20]) {
+        const gp = proj3D(rodPts[gi]);
+        if (gp) {
+          ctx2d.fillStyle = gi === 20 ? '#fde047' : '#94a3b8';
+          ctx2d.beginPath(); ctx2d.arc(gp.x, gp.y, gi === 20 ? 3.0 : 2.1, 0, Math.PI * 2); ctx2d.fill();
+        }
+      }
+    }
+
+    let lastTick = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      if (playing && frames.length > 0) {
+        const dt = (now - lastTick) / 1000;
+        if (dt >= 0.045) { // ~22 fps physics playback
+          lastTick = now;
+          if (frameIdx < frames.length - 1) {
+            frameIdx++;
+            applyFrame(frameIdx);
+          } else {
+            playing = false;
+            document.getElementById('playPauseBtn').textContent = '继续';
+          }
+        }
+      } else {
+        lastTick = now;
+      }
+      if (!useSoftware3D && renderer) {
+        renderer.render(scene, camera);
+      } else {
+        renderSoftware3DScene();
+      }
+    }
+
+    (() => {
+      requestAnimationFrame(animate);
+      if (!DEMO || !DEMO.strategies || !DEMO.strategies.length) {
+        document.getElementById('codePane').textContent = 'Failed to load demo_data.js';
+        return;
+      }
+      renderShowcaseList();
+      populateSeedsForStrategy(getActiveStrategy());
+      loadDemoReplay(0);
+    })();
+  </script>
+</body>
+</html>

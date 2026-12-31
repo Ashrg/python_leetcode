@@ -1,0 +1,18 @@
+{
+  "timestamp": "2026-12-31 23:39:48",
+  "best_trial_id": 15,
+  "dev_best_score": 115.037,
+  "holdout_mean_score": 96.72,
+  "holdout_land_rate": 0.8,
+  "holdout_outcomes": {
+    "landed": 16,
+    "line_break": 2,
+    "snagged_reef": 2,
+    "hook_thrown": 0,
+    "spooled": 0,
+    "timeout": 0
+  },
+  "ast_nodes": 344,
+  "branches": 8,
+  "loc": 18
+}

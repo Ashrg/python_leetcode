@@ -46,3 +46,15 @@ EMBED_TOOL_RESULTS: bool = _get_bool("EMBED_TOOL_RESULTS", False)
 
 # ---------- 记忆系统配置: 长期记忆 ------------
 USER_MD_PATH: str = os.getenv("USER_MD_PATH", "./memory/USER.md")
+MEMORY_MD_PATH: str = os.getenv("MEMORY_MD_PATH", "./memory/MEMORY.md")
+MEMORY_TOPICS_DIR: str = os.getenv("MEMORY_TOPICS_DIR", "./memory/topics")
+
+# ---------- Skills 与只读探索子 Agent 配置 ------------
+SKILLS_DIR: str = os.getenv("SKILLS_DIR", "./skills")
+# 留空时默认复用主模型 MODEL_NAME；也可显式指定更轻量的模型（如 deepseek-v4-flash）
+EXPLORE_MODEL: str = os.getenv("EXPLORE_MODEL", "")
+
+# ---------- 可观测性与大输出落盘配置 ------------
+TRACES_DIR: str = os.getenv("TRACES_DIR", "./traces")
+TOOL_OUTPUTS_DIR: str = os.getenv("TOOL_OUTPUTS_DIR", "./memory/tool_outputs")
+SPILLOVER_MAX_CHARS: int = _get_int("SPILLOVER_MAX_CHARS", 6000)
